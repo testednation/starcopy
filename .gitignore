@@ -1,0 +1,18 @@
+# Build intermediates & local test scratch
+build/
+_func_test/
+_shot_tmp/
+_t18dbg/
+proxy_gen/
+integrations/
+
+# Compiled binaries & installers (attach to GitHub Releases instead of committing)
+bin/
+*.exe
+*.dll
+*.res
+*.o
+*.obj
+*.log
+*.part
+*.ckpt

@@ -1,0 +1,5 @@
+LIBRARY StarCopyXpHook
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    StarCopy_SHFileOperationW
