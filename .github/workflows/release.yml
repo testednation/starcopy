@@ -105,8 +105,9 @@ jobs:
             }
 
             Write-Host "Building $exeName..."
-            $xpExtra = if ($isXp) { @('src/common/xp_shims.cpp') } else { @() }
-            & $gxx @exeFlags -municode @engineSrcs @xpExtra $resObj -o "bin/$exeName" @libs @staticTail
+            $srcs = @() + $engineSrcs + @($resObj)
+            if ($isXp) { $srcs += 'src/common/xp_shims.cpp' }
+            & $gxx @exeFlags -municode @srcs -o "bin/$exeName" @libs @staticTail
             if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
 
             if ($isXp) {
