@@ -16,6 +16,7 @@ namespace sc {
 
 struct CopyOptions {
     CopyMode mode{CopyMode::Force};
+    ConflictPolicy conflict{ConflictPolicy::Overwrite};
     bool verify{false};
     bool resume{false};
     bool use_unbuffered{true};
@@ -92,6 +93,8 @@ struct LiveProgress {
     std::wstring current_file;
     std::wstring bottleneck_hint;
     uint64_t elapsed_ms{0};
+    uint64_t file_bytes_done{0};
+    uint64_t file_bytes_total{0};
     bool queued_waiting{false};
 };
 

@@ -1,0 +1,182 @@
+name: Release StarCopy
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64 (x64 & x86)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-i686-gcc
+            mingw-w64-i686-binutils
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build x64, x86, and Windows XP SP3+ targets + PE Audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Force -Path bin, build, dist | Out-Null
+
+          function Audit-ZeroDep($objdump, $pe) {
+            $leaf = Split-Path -Leaf $pe
+            $dump = & $objdump -p $pe | Out-String
+            if ($dump -match 'libgcc_s|libstdc\+\+|libwinpthread') {
+              throw "MinGW runtime DLL leak detected in $leaf"
+            }
+            Write-Host "  [Zero-Dep PASS] $leaf"
+          }
+
+          function Audit-Xp($objdump, $pe) {
+            Audit-ZeroDep $objdump $pe
+            $leaf = Split-Path -Leaf $pe
+            $dump = & $objdump -p $pe
+            $forbidden = @(
+              'bcrypt\.dll','rstrtmgr\.dll','dwmapi\.dll','api-ms-win',
+              'RegGetValueW','RegDeleteTreeW','SetFileInformationByHandle',
+              'GetTickCount64','SHGetKnownFolderPath','inet_pton','inet_ntop',
+              'CopyFile2','FindFirstStreamW','GetDpiForWindow',
+              'InitOnceExecuteOnce','AcquireSRWLock','CancelIoEx'
+            )
+            foreach ($pat in $forbidden) {
+              if ($dump | Select-String -Pattern $pat) {
+                throw "XP PE import audit FAILED for $leaf ($pat)"
+              }
+            }
+            Write-Host "  [XP Audit PASS] $leaf"
+          }
+
+          $engineSrcs = @(
+            'src/engine/main.cpp','src/engine/topology.cpp','src/engine/copy_engine.cpp',
+            'src/engine/features.cpp','src/engine/peer_net.cpp','src/engine/mtp_device.cpp',
+            'src/engine/trusted_installer.cpp','src/engine/cli_shim.cpp','src/engine/sys_replace.cpp',
+            'src/engine/themes.cpp','src/engine/ui_progress.cpp','src/engine/explorer_hook.cpp'
+          )
+
+          foreach ($t in @('x64','x86','xp')) {
+            $msysBin = if ($t -eq 'x64') { 'C:\msys64\mingw64\bin' } else { 'C:\msys64\mingw32\bin' }
+            $env:PATH = "$msysBin;$env:PATH"
+            $gxx = Join-Path $msysBin 'g++.exe'
+            $windres = Join-Path $msysBin 'windres.exe'
+            $objdump = Join-Path $msysBin 'objdump.exe'
+            $isXp = ($t -eq 'xp')
+            $winver = if ($isXp) { @('-DSTARCOPY_XP=1','-D_WIN32_WINNT=0x0501','-DNTDDI_VERSION=0x05010300') } else { @('-D_WIN32_WINNT=0x0A00','-DNTDDI_VERSION=0x0A00000D') }
+            $common = @('-std=c++20','-O3','-Wall','-Wextra','-Wno-missing-field-initializers','-DUNICODE','-D_UNICODE','-DWIN32_LEAN_AND_MEAN','-static','-static-libgcc','-static-libstdc++') + $winver
+            $staticTail = @('-Wl,-Bstatic','-lstdc++','-lpthread','-Wl,-Bdynamic')
+
+            $resObj = "build/StarCopy_$t.res"
+            & $windres -I src/common src/common/StarCopy.rc -O coff -o $resObj
+            if ($LASTEXITCODE -ne 0) { throw "windres failed ($t)" }
+
+            $exeName = switch ($t) { 'x64' { 'StarCopy.exe' } 'x86' { 'StarCopy-x86.exe' } 'xp' { 'StarCopy-xp.exe' } }
+            $exeFlags = @() + $common
+            if ($isXp) { $exeFlags += '-Wl,--subsystem,console:5.01' }
+            $libs = if ($isXp) {
+              @('-lole32','-loleaut32','-lshell32','-ladvapi32','-luuid','-luser32','-lgdi32','-lpowrprof','-lws2_32')
+            } else {
+              @('-lole32','-loleaut32','-lshell32','-ladvapi32','-luuid','-luser32','-lgdi32','-lbcrypt','-lrstrtmgr','-lpowrprof','-lws2_32','-lportabledeviceguids')
+            }
+
+            Write-Host "Building $exeName..."
+            $xpExtra = if ($isXp) { @('src/common/xp_shims.cpp') } else { @() }
+            & $gxx @exeFlags -municode @engineSrcs @xpExtra $resObj -o "bin/$exeName" @libs @staticTail
+            if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
+
+            if ($isXp) {
+              Audit-Xp $objdump "bin/$exeName"
+              & $gxx @common -Wl,--subsystem,windows:5.01 -shared src/shell/xp_hook_dllmain.cpp src/shell/iat_hook.cpp src/common/xp_shims.cpp src/shell/StarCopyXpHook.def -o bin/StarCopyXpHook.dll -lole32 -lshell32 -ladvapi32 -luuid -luser32 @staticTail
+              if ($LASTEXITCODE -ne 0) { throw "StarCopyXpHook.dll build failed" }
+              Audit-Xp $objdump 'bin/StarCopyXpHook.dll'
+            } else {
+              Audit-ZeroDep $objdump "bin/$exeName"
+              $dllName = if ($t -eq 'x64') { 'StarCopyShell.dll' } else { 'StarCopyShell-x86.dll' }
+              & $gxx @common -shared src/shell/dllmain.cpp src/shell/file_op_proxy.cpp src/shell/drag_drop_ext.cpp src/shell/iat_hook.cpp src/shell/StarCopyShell.def -o "bin/$dllName" -lole32 -lshell32 -ladvapi32 -luuid -luser32 @staticTail
+              if ($LASTEXITCODE -ne 0) { throw "$dllName build failed" }
+              Audit-ZeroDep $objdump "bin/$dllName"
+            }
+          }
+
+          # Smoke tests on Windows runner
+          .\bin\StarCopy.exe --version
+          .\bin\StarCopy.exe --list-themes
+          .\bin\StarCopy.exe --status
+
+          # Build Unified Inno Setup 6 Installer
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          & $iscc "/DMyAppVersion=$version" installer-unified.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+          # Package portable ZIP and SHA256SUMS.txt
+          $stage = "dist/StarCopy-$version"
+          New-Item -ItemType Directory -Force -Path "$stage/legacy" | Out-Null
+          Copy-Item bin/StarCopy.exe, bin/StarCopyShell.dll, bin/StarCopy-x86.exe, bin/StarCopyShell-x86.dll, README.md, VERSION "$stage/"
+          Copy-Item bin/StarCopy-xp.exe, bin/StarCopyXpHook.dll "$stage/legacy/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/StarCopy-$version-portable.zip" -Force
+          Copy-Item "bin/StarCopySetup-v$version.exe" "dist/"
+          Copy-Item bin/StarCopy.exe "dist/StarCopy-$version-x64.exe"
+          Copy-Item bin/StarCopy-x86.exe "dist/StarCopy-$version-x86.exe"
+          Copy-Item bin/StarCopy-xp.exe "dist/StarCopy-$version-xp.exe"
+
+          Push-Location dist
+          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding Ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
+          $notes = @"
+          ## StarCopy $tag
+
+          ### Highlights
+          - **TeraCopy & Curated Theme Engine (12 Built-In Themes + Auto):** Includes **TeraCopy Dark**, **TeraCopy Classic**, **TeraCopy Pro (Cyan)**, **TeraCopy Slate (Amber)**, **StarCopy Dark/Light**, **FastCopy Classic**, **Windows 11 Fluent**, **Nord Frost**, **Dracula**, **Synthwave Neon**, and **High Contrast** — with authentic TeraCopy glossy specular bars, **Dual Progress Bars** (Current File + Overall), live dropdown switcher, System Tray Theme submenu, `--theme=<id>`, `--set-theme=<id>`, `--list-themes`, and `--preview-theme`.
+          - **Auto-Close CMD Window on Startup:** Immediately hides & detaches (`ShowWindow(SW_HIDE)` + `FreeConsole()`) the console window on `--daemon`, `--hook`, `--peer`, `--hide-console`, or standalone GUI/Explorer launches (with `--keep-console` opt-out for CLI debugging) plus a single-instance daemon mutex.
+          - **TeraCopy-Style Conflict Resolution (`--conflict=overwrite|skip|newer|rename`):** Supports Keep-Both auto-renaming (`file (2).ext`, `file (3).ext`).
+          - **Always-On-Top Pin & Compact Mini-Mode (`--topmost` / `--compact`):** Toggleable right in the progress window.
+          - **Transfer History & Report Logging (`--history` / `--log=<path>`):** Automatic timestamped audit log in `%LOCALAPPDATA%\StarCopy\history.log`.
+
+          ### Verification
+          - Zero-dependency static C++20/Win32 builds (no MinGW/MSVC runtime DLLs)
+          - Windows XP SP3+ PE audit PASS (`Subsystem 5.01`, zero Vista+ imports)
+          - Unified Inno Setup 6 installer (`StarCopySetup-v$version.exe`) + Portable multi-arch ZIP
+          "@
+          gh release create $tag `
+            "dist/StarCopySetup-v$version.exe" `
+            "dist/StarCopy-$version-portable.zip" `
+            "dist/StarCopy-$version-x64.exe" `
+            "dist/StarCopy-$version-x86.exe" `
+            "dist/StarCopy-$version-xp.exe" `
+            "dist/SHA256SUMS.txt" `
+            --title "StarCopy $tag" `
+            --notes $notes

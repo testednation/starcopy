@@ -16,6 +16,11 @@ struct IoRingApi {
 
 namespace sc {
 
+// MinGW-w64 11 headers predate Win11 22H2 IoRing v3 enum constants (300 & advisory bit 1)
+static constexpr int kIoRingVersion3Value = 300;
+static constexpr IORING_CREATE_ADVISORY_FLAGS kIoRingSkipBuilderChecks =
+    static_cast<IORING_CREATE_ADVISORY_FLAGS>(1);
+
 // Dynamically loads Windows 11 IoRing APIs from kernelbase.dll so the same binary
 // runs with IoRing acceleration on Win11 22H2/24H2 and gracefully falls back on Win10.
 struct IoRingApi {
@@ -65,7 +70,7 @@ private:
             api.SubmitIoRing && api.PopIoRingCompletion &&
             api.BuildIoRingReadFile && api.BuildIoRingWriteFile) {
             IORING_CAPABILITIES caps{};
-            if (SUCCEEDED(api.QueryIoRingCapabilities(&caps)) && caps.MaxVersion >= IORING_VERSION_3) {
+            if (SUCCEEDED(api.QueryIoRingCapabilities(&caps)) && static_cast<int>(caps.MaxVersion) >= kIoRingVersion3Value) {
                 api.max_version = caps.MaxVersion;
                 api.available = true;
             }

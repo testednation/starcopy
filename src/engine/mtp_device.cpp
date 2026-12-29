@@ -10,7 +10,8 @@
 #include <cstdio>
 #include <cwctype>
 
-#ifndef STARCOPY_XP
+#if !defined(STARCOPY_XP) && __has_include(<portabledeviceapi.h>)
+#define STARCOPY_HAS_WPD 1
 #include <initguid.h>
 #include <objbase.h>
 #include <portabledeviceapi.h>
@@ -27,7 +28,7 @@ std::wstring to_lower_w(std::wstring s) {
     return s;
 }
 
-#ifndef STARCOPY_XP
+#ifdef STARCOPY_HAS_WPD
 std::vector<std::wstring> split_mtp_path(const std::wstring& p) {
     std::vector<std::wstring> parts;
     std::wstring cur;
@@ -111,7 +112,7 @@ std::vector<DiskDeviceInfo> enumerate_disk_devices() {
     return list;
 }
 
-#ifdef STARCOPY_XP
+#ifndef STARCOPY_HAS_WPD
 
 std::vector<MtpDeviceInfo> enumerate_mtp_devices() {
     return {};

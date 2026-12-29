@@ -511,6 +511,43 @@ try {
         $xpDev = & $scXp --devices | Out-String
         Assert-True ($LASTEXITCODE -eq 0 -and $xpDev -match 'C:\\') "XP --devices failed: $xpDev"
     }
+
+    Run-Test "24. TeraCopy & Curated Themes (--list-themes, --set-theme, --status)" {
+        $thOut = & $sc --list-themes | Out-String
+        Assert-True ($LASTEXITCODE -eq 0 -and $thOut -match 'teracopy-dark' -and $thOut -match 'teracopy-classic' -and $thOut -match 'teracopy-pro' -and $thOut -match 'nord' -and $thOut -match 'dracula') "--list-themes missing expected themes: $thOut"
+
+        & $sc --set-theme=teracopy-dark | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "--set-theme=teracopy-dark failed"
+        $stOut = & $sc --status | Out-String
+        Assert-True ($stOut -match 'teracopy-dark' -and $stOut -match 'Auto-Close Console') "--status missing theme/console status: $stOut"
+        & $sc --set-theme=auto | Out-Null
+    }
+
+    Run-Test "25. TeraCopy-style Conflict Auto-Rename (--conflict=rename Keep Both)" {
+        $src = "$WorkDir\t25_src"; $dst = "$WorkDir\t25_dst"
+        New-Item -ItemType Directory -Force -Path $src, $dst | Out-Null
+        [IO.File]::WriteAllText("$src\report.txt", "new-version")
+        [IO.File]::WriteAllText("$dst\report.txt", "orig-version")
+
+        & $sc --conflict=rename --silent "$src\report.txt" "$dst\"
+        Assert-True ($LASTEXITCODE -eq 0) "--conflict=rename failed"
+        Assert-True ([IO.File]::ReadAllText("$dst\report.txt") -eq "orig-version") "Original file was overwritten!"
+        Assert-True ((Test-Path "$dst\report (2).txt") -and ([IO.File]::ReadAllText("$dst\report (2).txt") -eq "new-version")) "Auto-renamed 'report (2).txt' missing or wrong content"
+    }
+
+    Run-Test "26. Transfer History & Custom Report Logging (--log & --history)" {
+        $src = "$WorkDir\t26_src.txt"; $dst = "$WorkDir\t26_dst"; $logFile = "$WorkDir\t26_report.log"
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        [IO.File]::WriteAllText($src, "history-log-check")
+
+        & $sc "--log=$logFile" --silent $src "$dst\"
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $logFile)) "Custom log file not created"
+        $logTxt = Get-Content $logFile -Raw
+        Assert-True ($logTxt -match 't26_src\.txt') "Custom log missing source entry: $logTxt"
+
+        $histOut = & $sc --history=5 | Out-String
+        Assert-True ($LASTEXITCODE -eq 0 -and $histOut -match 'Transfer History') "--history failed: $histOut"
+    }
 } finally {
     if (Test-Path $WorkDir) { & $sc --mode=delete --silent $WorkDir }
 }

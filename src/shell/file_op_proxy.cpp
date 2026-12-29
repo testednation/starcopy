@@ -43,9 +43,9 @@ HANDLE connect_or_launch_daemon() {
     HANDLE h = try_open();
     if (h != INVALID_HANDLE_VALUE) return h;
 
-    // Auto-launch StarCopy.exe --daemon --silent
+    // Auto-launch StarCopy.exe --daemon --silent --hide-console
     std::wstring exe = get_engine_exe_path();
-    std::wstring cmd = L"\"" + exe + L"\" --daemon --silent";
+    std::wstring cmd = L"\"" + exe + L"\" --daemon --silent --hide-console";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;

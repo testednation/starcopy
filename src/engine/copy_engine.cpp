@@ -272,13 +272,16 @@ static bool clear_readonly_if_exists(const std::wstring& dst_long) {
     return true;
 }
 
-static bool should_skip_by_mode(const FileTask& t, CopyMode mode) {
-    if (mode == CopyMode::Force || mode == CopyMode::Move) return false;
+static bool should_skip_by_mode(const FileTask& t, CopyMode mode, ConflictPolicy conflict = ConflictPolicy::Overwrite) {
+    if (conflict == ConflictPolicy::Rename) return false;
+    bool eff_noover = (mode == CopyMode::DiffNoOverwrite) || (conflict == ConflictPolicy::Skip);
+    bool eff_newer  = (mode == CopyMode::DiffNewer) || (conflict == ConflictPolicy::Newer);
+    if (!eff_noover && !eff_newer && (mode == CopyMode::Force || mode == CopyMode::Move)) return false;
     WIN32_FILE_ATTRIBUTE_DATA dst_info{};
     if (!GetFileAttributesExW(t.dst_long.c_str(), GetFileExInfoStandard, &dst_info)) {
         return false; // Destination doesn't exist -> must copy
     }
-    if (mode == CopyMode::DiffNoOverwrite) {
+    if (eff_noover) {
         return true;
     }
     uint64_t dst_size = (static_cast<uint64_t>(dst_info.nFileSizeHigh) << 32) | dst_info.nFileSizeLow;
@@ -287,7 +290,7 @@ static bool should_skip_by_mode(const FileTask& t, CopyMode mode) {
     // 2-second tolerance for FAT/exFAT timestamp granularity (20,000,000 * 100ns ticks)
     constexpr uint64_t kTwoSec = 20000000ULL;
 
-    if (mode == CopyMode::DiffNewer) {
+    if (eff_newer) {
         return dst_mt + kTwoSec >= src_mt;
     }
     if (mode == CopyMode::DiffSizeDate || mode == CopyMode::Sync) {
@@ -367,13 +370,23 @@ static bool try_zero_copy_clone(const FileTask& t, const VolumeTopology& src_top
         uint64_t offset = 0;
         while (ok && offset < total_aligned) {
             uint64_t chunk = std::min<uint64_t>(kMaxExtent, total_aligned - offset);
-            DUPLICATE_EXTENTS_DATA ded{};
+            struct ScDuplicateExtentsData {
+                HANDLE FileHandle;
+                LARGE_INTEGER SourceFileOffset;
+                LARGE_INTEGER TargetFileOffset;
+                LARGE_INTEGER ByteCount;
+            } ded{};
             ded.FileHandle = hSrc;
             ded.SourceFileOffset.QuadPart = static_cast<LONGLONG>(offset);
             ded.TargetFileOffset.QuadPart = static_cast<LONGLONG>(offset);
             ded.ByteCount.QuadPart = static_cast<LONGLONG>(chunk);
             DWORD ret = 0;
-            if (!DeviceIoControl(hDst, FSCTL_DUPLICATE_EXTENTS_TO_FILE, &ded, sizeof(ded), nullptr, 0, &ret, nullptr)) {
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE
+            constexpr DWORD kFsctlDupExtents = CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA);
+#else
+            constexpr DWORD kFsctlDupExtents = FSCTL_DUPLICATE_EXTENTS_TO_FILE;
+#endif
+            if (!DeviceIoControl(hDst, kFsctlDupExtents, &ded, sizeof(ded), nullptr, 0, &ret, nullptr)) {
                 ok = false;
                 break;
             }
@@ -1105,7 +1118,7 @@ static void copy_small_batch_ioring(
 #ifdef STARCOPY_XP
     for (const auto& t : batch) {
         if (cancel && cancel->load(std::memory_order_relaxed)) break;
-        if (should_skip_by_mode(t, opts.mode)) {
+        if (should_skip_by_mode(t, opts.mode, opts.conflict)) {
             stats.files_skipped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -1142,7 +1155,7 @@ static void copy_small_batch_ioring(
     if (use_ring) {
         IORING_CREATE_FLAGS flags{};
         flags.Required = IORING_CREATE_REQUIRED_FLAGS_NONE;
-        flags.Advisory = IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS;
+        flags.Advisory = kIoRingSkipBuilderChecks;
         if (FAILED(io.CreateIoRing(io.max_version, flags, 64, 64, &ring))) {
             use_ring = false;
             ring = nullptr;
@@ -1171,7 +1184,7 @@ static void copy_small_batch_ioring(
 
         while (pos < batch.size() && ring_slots.size() < kMaxBatchFiles) {
             const FileTask& t = batch[pos++];
-            if (should_skip_by_mode(t, opts.mode)) {
+            if (should_skip_by_mode(t, opts.mode, opts.conflict)) {
                 stats.files_skipped.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1469,9 +1482,13 @@ CopyResult CopyEngine::execute(
     std::atomic<bool> queued_waiting{false};
     std::mutex cur_file_mtx;
     std::wstring current_file_name;
-    auto set_current_file = [&](const std::wstring& long_path) {
+    uint64_t current_file_total = 0;
+    uint64_t current_file_base = 0;
+    auto set_current_file = [&](const std::wstring& long_path, uint64_t fsize) {
         std::lock_guard<std::mutex> g(cur_file_mtx);
         current_file_name = base_name(long_path);
+        current_file_total = fsize;
+        current_file_base = stats.bytes_copied.load(std::memory_order_relaxed);
     };
 
     // Start progress reporter BEFORE acquiring disk scheduler so UI can display "Queued behind Disk X" + Run Now!
@@ -1501,6 +1518,9 @@ CopyResult CopyEngine::execute(
                     {
                         std::lock_guard<std::mutex> g(cur_file_mtx);
                         lp.current_file = lp.queued_waiting ? L"Waiting for busy physical disk..." : current_file_name;
+                        lp.file_bytes_total = current_file_total;
+                        uint64_t delta = (bdone >= current_file_base) ? (bdone - current_file_base) : 0;
+                        lp.file_bytes_done = (current_file_total > 0) ? std::min<uint64_t>(delta, current_file_total) : 0;
                     }
                     double mbps = static_cast<double>(p.speed_bps) / (1024.0 * 1024.0);
                     lp.bottleneck_hint = lp.queued_waiting
@@ -1534,7 +1554,8 @@ CopyResult CopyEngine::execute(
     }
 
     // Fast same-volume Move shortcut (instant metadata rename)
-    if (opts.mode == CopyMode::Move && same_volume(res.src_topo, res.dst_topo) && !opts.verify &&
+    if (opts.mode == CopyMode::Move && opts.conflict == ConflictPolicy::Overwrite &&
+        same_volume(res.src_topo, res.dst_topo) && !opts.verify &&
         opts.include_patterns.empty() && opts.exclude_patterns.empty()) {
         bool all_moved = true;
         for (size_t i = 0; i < sources.size(); ++i) {
@@ -1604,7 +1625,7 @@ CopyResult CopyEngine::execute(
                     }
                 }
                 if (!local_batch.empty()) {
-                    set_current_file(local_batch.front().src_long);
+                    set_current_file(local_batch.front().src_long, local_batch.front().size);
                     while (pause_flag && pause_flag->load(std::memory_order_relaxed) &&
                            !(cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
                         Sleep(30);
@@ -1629,8 +1650,8 @@ CopyResult CopyEngine::execute(
                 large_q.pop_front();
             }
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
-            set_current_file(t.src_long);
-            if (should_skip_by_mode(t, opts.mode)) {
+            set_current_file(t.src_long, t.size);
+            if (should_skip_by_mode(t, opts.mode, opts.conflict)) {
                 stats.files_skipped.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1748,7 +1769,9 @@ CopyResult CopyEngine::execute(
                     }
                     FileTask ft;
                     ft.src_long = std::move(child_s);
-                    ft.dst_long = std::move(child_d);
+                    ft.dst_long = (opts.conflict == ConflictPolicy::Rename)
+                        ? resolve_unique_rename_path(child_d)
+                        : std::move(child_d);
                     ft.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
                     ft.attrs = fd.dwFileAttributes;
                     ft.ctime = fd.ftCreationTime;
@@ -1822,7 +1845,8 @@ CopyResult CopyEngine::execute(
         } else {
             FileTask ft;
             ft.src_long = s_long;
-            ft.dst_long = dst_is_dir ? join_path(dst_root_long, name_override) : dst_root_long;
+            std::wstring raw_dst = dst_is_dir ? join_path(dst_root_long, name_override) : dst_root_long;
+            ft.dst_long = (opts.conflict == ConflictPolicy::Rename) ? resolve_unique_rename_path(raw_dst) : std::move(raw_dst);
             ft.size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
             ft.attrs = info.dwFileAttributes;
             ft.ctime = info.ftCreationTime;

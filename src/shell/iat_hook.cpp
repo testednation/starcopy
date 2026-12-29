@@ -73,7 +73,7 @@ HANDLE connect_or_start_daemon_xp_safe() {
     if (h != INVALID_HANDLE_VALUE) return h;
 
     std::wstring exe = find_engine_exe_xp_safe();
-    std::wstring cmd = L"\"" + exe + L"\" --daemon --silent";
+    std::wstring cmd = L"\"" + exe + L"\" --daemon --silent --hide-console";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;

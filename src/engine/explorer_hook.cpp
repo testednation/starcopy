@@ -1,5 +1,6 @@
 #include "explorer_hook.h"
 #include "copy_engine.h"
+#include "themes.h"
 #include "ui_progress.h"
 #include "../common/protocol.h"
 #include "../common/win_paths.h"
@@ -22,11 +23,13 @@ namespace sc {
 namespace {
 
 constexpr ULONG_PTR kSyntheticMarker = 0x53544350ULL; // 'STCP' - lets fallback Ctrl+V pass untouched
-constexpr UINT kMsgHandlePaste = WM_APP + 77;
-constexpr UINT kMsgDaemonTray  = WM_APP + 78;
-constexpr UINT kTrayMenuToggle = 2001;
-constexpr UINT kTrayMenuOpen   = 2002;
-constexpr UINT kTrayMenuExit   = 2003;
+constexpr UINT kMsgHandlePaste  = WM_APP + 77;
+constexpr UINT kMsgDaemonTray   = WM_APP + 78;
+constexpr UINT kTrayMenuToggle  = 2001;
+constexpr UINT kTrayMenuOpen    = 2002;
+constexpr UINT kTrayMenuExit    = 2003;
+constexpr UINT kTrayMenuPreview = 2004;
+constexpr UINT kTrayThemeBase   = 2100;
 
 HWND g_hook_hwnd = nullptr;
 HHOOK g_kbd_hook = nullptr;
@@ -245,10 +248,20 @@ LRESULT CALLBACK hook_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         POINT pt{};
         GetCursorPos(&pt);
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, L"StarCopy v0.6.0 (COM + Ctrl+V + LAN Peer + MTP)");
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, L"StarCopy v0.7.0 (COM + Ctrl+V + LAN Peer + MTP)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kTrayMenuToggle,
                     g_hook_paused.load() ? L"Resume Explorer Ctrl+V Hook" : L"Pause Explorer Ctrl+V Hook");
+
+        HMENU theme_sub = CreatePopupMenu();
+        auto choices = list_theme_choices();
+        std::wstring cur_theme = load_saved_theme_id();
+        for (size_t i = 0; i < choices.size(); ++i) {
+            UINT flags = MF_STRING | ((choices[i].id == cur_theme) ? MF_CHECKED : MF_UNCHECKED);
+            AppendMenuW(theme_sub, flags, kTrayThemeBase + static_cast<UINT>(i), choices[i].display_name.c_str());
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(theme_sub), L"UI Theme");
+        AppendMenuW(menu, MF_STRING, kTrayMenuPreview, L"Preview Theme UI...");
         AppendMenuW(menu, MF_STRING, kTrayMenuOpen, L"Open StarCopy Folder");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kTrayMenuExit, L"Exit StarCopy Daemon");
@@ -259,7 +272,13 @@ LRESULT CALLBACK hook_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
     if (msg == WM_COMMAND) {
         UINT id = LOWORD(wParam);
-        if (id == kTrayMenuToggle) {
+        auto choices = list_theme_choices();
+        if (id >= kTrayThemeBase && id < kTrayThemeBase + choices.size()) {
+            save_default_theme_id(choices[id - kTrayThemeBase].id);
+        } else if (id == kTrayMenuPreview) {
+            std::wstring active = load_saved_theme_id();
+            std::thread([active]() { run_theme_preview_demo(active); }).detach();
+        } else if (id == kTrayMenuToggle) {
             g_hook_paused.store(!g_hook_paused.load());
         } else if (id == kTrayMenuOpen) {
             wchar_t path[MAX_PATH] = {};
@@ -318,7 +337,7 @@ int run_explorer_paste_hook(bool with_daemon, bool silent) {
         nid.uCallbackMessage = kMsgDaemonTray;
         HICON hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
         nid.hIcon = hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy(nid.szTip, L"StarCopy v0.6.0 - Active (COM + Ctrl+V + Peer + MTP)", 127);
+        wcsncpy(nid.szTip, L"StarCopy v0.7.0 - Active (COM + Ctrl+V + Peer + MTP)", 127);
         Shell_NotifyIconW(NIM_ADD, &nid);
     }
 

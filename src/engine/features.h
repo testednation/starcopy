@@ -18,6 +18,16 @@ enum class PostCopyAction : uint32_t {
     Shutdown = 5,
 };
 
+enum class ConflictPolicy : uint32_t {
+    Overwrite = 0,  // Default: follow CopyMode
+    Skip = 1,       // Skip existing files
+    Newer = 2,      // Overwrite only if source is newer
+    Rename = 3,     // TeraCopy-style Keep Both: "file (2).ext", "file (3).ext"
+};
+
+// --- TeraCopy-style Auto-Rename on Collision ---
+std::wstring resolve_unique_rename_path(const std::wstring& dst_long);
+
 // --- Glob filtering ("*.iso;*.wim", "node_modules;.git;*.tmp") ---
 std::vector<std::wstring> split_patterns(const std::wstring& spec);
 bool glob_match_ci(const std::wstring& pattern, const std::wstring& text);
@@ -38,11 +48,30 @@ struct PresetConfig {
     bool hardlinks{false};
     uint32_t limit_mbps{0};
     std::wstring after{L"none"};
+    std::wstring conflict{L"overwrite"};
+    std::wstring theme;
 };
 std::wstring presets_ini_path();
 bool save_preset(const std::wstring& name, const PresetConfig& p);
 bool load_preset(const std::wstring& name, PresetConfig& out);
 std::vector<std::wstring> list_presets();
+
+// --- Transfer History & Report Logging (%LOCALAPPDATA%\StarCopy\history.log) ---
+struct TransferHistoryEntry {
+    std::wstring mode;
+    std::wstring source;
+    std::wstring destination;
+    uint64_t files_copied{0};
+    uint64_t files_skipped{0};
+    uint64_t bytes_copied{0};
+    uint64_t elapsed_ms{0};
+    uint64_t errors{0};
+    uint64_t verified_ok{0};
+    uint64_t verified_fail{0};
+};
+std::wstring history_log_path();
+bool append_transfer_history(const TransferHistoryEntry& entry, const std::wstring& extra_log_path = L"");
+int print_transfer_history(size_t max_entries = 20);
 
 // --- Full NTFS Fidelity Helpers ---
 bool copy_ntfs_acl(const std::wstring& src_long, const std::wstring& dst_long);

@@ -61,6 +61,26 @@ std::wstring app_data_dir() {
 
 } // namespace
 
+std::wstring resolve_unique_rename_path(const std::wstring& dst_long) {
+    if (GetFileAttributesW(dst_long.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return dst_long;
+    }
+    size_t slash = dst_long.find_last_of(L"\\/");
+    std::wstring dir = (slash == std::wstring::npos) ? L"" : dst_long.substr(0, slash + 1);
+    std::wstring fname = (slash == std::wstring::npos) ? dst_long : dst_long.substr(slash + 1);
+    size_t dot = fname.find_last_of(L'.');
+    std::wstring stem = (dot == std::wstring::npos || dot == 0) ? fname : fname.substr(0, dot);
+    std::wstring ext  = (dot == std::wstring::npos || dot == 0) ? L"" : fname.substr(dot);
+
+    for (uint32_t idx = 2; idx < 100000; ++idx) {
+        std::wstring cand = dir + stem + L" (" + std::to_wstring(idx) + L")" + ext;
+        if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return cand;
+        }
+    }
+    return dst_long;
+}
+
 std::vector<std::wstring> split_patterns(const std::wstring& spec) {
     std::vector<std::wstring> out;
     std::wstring cur;
@@ -122,6 +142,8 @@ bool save_preset(const std::wstring& name, const PresetConfig& p) {
     ok &= put(L"hardlinks", p.hardlinks ? L"1" : L"0");
     ok &= put(L"limit_mbps", std::to_wstring(p.limit_mbps));
     ok &= put(L"after", p.after);
+    ok &= put(L"conflict", p.conflict.empty() ? L"overwrite" : p.conflict);
+    if (!p.theme.empty()) ok &= put(L"theme", p.theme);
     return ok;
 }
 
@@ -147,6 +169,8 @@ bool load_preset(const std::wstring& name, PresetConfig& out) {
     out.hardlinks    = GetPrivateProfileIntW(name.c_str(), L"hardlinks", 0, ini.c_str()) != 0;
     out.limit_mbps   = static_cast<uint32_t>(GetPrivateProfileIntW(name.c_str(), L"limit_mbps", 0, ini.c_str()));
     out.after        = get_s(L"after", L"none");
+    out.conflict     = get_s(L"conflict", L"overwrite");
+    out.theme        = get_s(L"theme", L"");
     return true;
 }
 
@@ -162,6 +186,62 @@ std::vector<std::wstring> list_presets() {
         p += wcslen(p) + 1;
     }
     return out;
+}
+
+std::wstring history_log_path() {
+    return app_data_dir() + L"\\history.log";
+}
+
+bool append_transfer_history(const TransferHistoryEntry& e, const std::wstring& extra_log_path) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    double sec = static_cast<double>(std::max<uint64_t>(e.elapsed_ms, 1)) / 1000.0;
+    double mb = static_cast<double>(e.bytes_copied) / (1024.0 * 1024.0);
+    double mbps = mb / sec;
+
+    wchar_t hdr[256];
+    swprintf(hdr, 256,
+             L"%04u-%02u-%02u %02u:%02u:%02u | %-12ls | %6llu ok %4llu skip %3llu err | %8.2f MB @ %6.1f MB/s (%5.2fs) | V:%llu/%llu | ",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+             e.mode.c_str(), e.files_copied, e.files_skipped, e.errors,
+             mb, mbps, sec, e.verified_ok, e.verified_fail);
+    std::wstring line = std::wstring(hdr) + e.source + L" -> " + e.destination + L"\n";
+    std::string u8 = wide_to_utf8(line);
+
+    auto write_file = [&](const std::wstring& path) -> bool {
+        if (path.empty()) return true;
+        std::ofstream ofs(wide_to_utf8(path), std::ios::binary | std::ios::app);
+        if (!ofs) return false;
+        ofs.write(u8.data(), static_cast<std::streamsize>(u8.size()));
+        return ofs.good();
+    };
+
+    bool ok1 = write_file(history_log_path());
+    bool ok2 = extra_log_path.empty() ? true : write_file(extra_log_path);
+    return ok1 && ok2;
+}
+
+int print_transfer_history(size_t max_entries) {
+    std::wstring p = history_log_path();
+    std::ifstream ifs(wide_to_utf8(p), std::ios::binary);
+    if (!ifs) {
+        wprintf(L"[StarCopy] No transfer history yet (%ls)\n", p.c_str());
+        return 0;
+    }
+    std::vector<std::string> lines;
+    std::string raw;
+    while (std::getline(ifs, raw)) {
+        while (!raw.empty() && (raw.back() == '\r' || raw.back() == '\n')) raw.pop_back();
+        if (!raw.empty()) lines.push_back(raw);
+    }
+    wprintf(L"[StarCopy] Transfer History (%ls) - showing last %zu of %zu:\n",
+            p.c_str(), std::min(max_entries, lines.size()), lines.size());
+    size_t start = (lines.size() > max_entries) ? (lines.size() - max_entries) : 0;
+    for (size_t i = start; i < lines.size(); ++i) {
+        std::wstring w = utf8_to_wide(lines[i]);
+        wprintf(L"  %ls\n", w.c_str());
+    }
+    return 0;
 }
 
 bool copy_ntfs_acl(const std::wstring& src_long, const std::wstring& dst_long) {

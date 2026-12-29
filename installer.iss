@@ -1,6 +1,6 @@
-; StarCopy v0.6.0 Single-Arch Inno Setup 6 Installer Script
+; StarCopy v0.7.0 Single-Arch Inno Setup 6 Installer Script
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.7.0"
 #endif
 #ifndef MyArch
   #define MyArch "x64"
@@ -50,8 +50,9 @@ Source: "README.md";             DestDir: "{app}"; Flags: ignoreversion
 Source: "VERSION";               DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\StarCopy Status";    Filename: "{app}\{#MyAppExeName}"; Parameters: "--status"
-Name: "{group}\Uninstall StarCopy"; Filename: "{uninstallexe}"
+Name: "{group}\StarCopy Theme Preview"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--preview-theme --hide-console"
+Name: "{group}\StarCopy Status";        Filename: "{app}\{#MyAppExeName}"; Parameters: "--status"
+Name: "{group}\Uninstall StarCopy";     Filename: "{uninstallexe}"
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
@@ -59,7 +60,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-shell"; Flags: runhidden waituntilterminated; Tasks: shellcom
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-hook";  Flags: runhidden waituntilterminated; Tasks: pastehook
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon --hook --peer --silent"; Flags: nowait runhidden skipifsilent; Tasks: pastehook
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon --hook --peer --silent --hide-console"; Flags: nowait runhidden skipifsilent; Tasks: pastehook
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--release-shell"; Flags: runhidden waituntilterminated; RunOnceId: "StarCopyReleaseShell"

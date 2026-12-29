@@ -4,8 +4,8 @@
 1 24 "StarCopy.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,6,0,0
-PRODUCTVERSION  0,6,0,0
+FILEVERSION     0,7,0,0
+PRODUCTVERSION  0,7,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "ShternWare"
             VALUE "FileDescription",  "StarCopy - FastCopy-Class Windows Copy Engine"
-            VALUE "FileVersion",      "0.6.0.0"
+            VALUE "FileVersion",      "0.7.0.0"
             VALUE "InternalName",     "StarCopy"
             VALUE "OriginalFilename", "StarCopy.exe"
             VALUE "ProductName",      "StarCopy"
-            VALUE "ProductVersion",   "0.6.0.0"
+            VALUE "ProductVersion",   "0.7.0.0"
         END
     END
     BLOCK "VarFileInfo"

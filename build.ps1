@@ -96,10 +96,12 @@ function Invoke-BuildTarget([string]$Target) {
         (Join-Path $root 'src\engine\trusted_installer.cpp'),
         (Join-Path $root 'src\engine\cli_shim.cpp'),
         (Join-Path $root 'src\engine\sys_replace.cpp'),
+        (Join-Path $root 'src\engine\themes.cpp'),
         (Join-Path $root 'src\engine\ui_progress.cpp'),
         (Join-Path $root 'src\engine\explorer_hook.cpp')
     )
     if (Test-Path $resObj) { $engineSrcs += $resObj }
+    if ($isXp) { $engineSrcs += (Join-Path $root 'src\common\xp_shims.cpp') }
 
     $exeFlags = @() + $commonFlags
     if ($isXp) { $exeFlags += '-Wl,--subsystem,console:5.01' }
@@ -121,6 +123,7 @@ function Invoke-BuildTarget([string]$Target) {
         $xpDllSrcs = @(
             (Join-Path $root 'src\shell\xp_hook_dllmain.cpp'),
             (Join-Path $root 'src\shell\iat_hook.cpp'),
+            (Join-Path $root 'src\common\xp_shims.cpp'),
             (Join-Path $root 'src\shell\StarCopyXpHook.def')
         )
         $xpDllFlags = @() + $commonFlags + @('-Wl,--subsystem,windows:5.01', '-shared')

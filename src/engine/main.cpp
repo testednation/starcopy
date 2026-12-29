@@ -25,12 +25,13 @@
 #include "mtp_device.h"
 #include "peer_net.h"
 #include "sys_replace.h"
+#include "themes.h"
 #include "trusted_installer.h"
 #include "ui_progress.h"
 
 namespace {
 
-static constexpr const wchar_t* kStarCopyVersion = L"0.6.0";
+static constexpr const wchar_t* kStarCopyVersion = L"0.7.0";
 #if defined(STARCOPY_XP)
 static constexpr const wchar_t* kStarCopyArchTag = L"x86 Windows XP SP3+";
 #elif defined(_WIN64)
@@ -43,6 +44,41 @@ static constexpr const wchar_t* kClsidFileOperation = L"{3ad05575-8857-4850-9277
 static constexpr const wchar_t* kClsidStarDragDrop  = L"{9E7C4B12-6A31-4D85-9C2F-54A18B7D3E01}";
 static constexpr const wchar_t* kRunKey             = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static constexpr const wchar_t* kRunValueName       = L"StarCopy";
+
+bool is_sole_console_owner() {
+    using FnGetConsoleProcessList = DWORD(WINAPI*)(LPDWORD, DWORD);
+    static auto fn = []() -> FnGetConsoleProcessList {
+        HMODULE h = GetModuleHandleW(L"kernel32.dll");
+        return h ? reinterpret_cast<FnGetConsoleProcessList>(reinterpret_cast<void*>(GetProcAddress(h, "GetConsoleProcessList"))) : nullptr;
+    }();
+    if (!fn) return true;
+    DWORD pids[4] = {};
+    DWORD count = fn(pids, 4);
+    return count <= 1;
+}
+
+void auto_close_console_on_startup(bool force_close) {
+    HWND hCon = GetConsoleWindow();
+    if (!hCon) return;
+    bool sole = is_sole_console_owner();
+    if (!force_close && !sole) return;
+    if (sole) {
+        ShowWindow(hCon, SW_HIDE);
+    }
+    FreeConsole();
+    (void)freopen("NUL", "r", stdin);
+    (void)freopen("NUL", "w", stdout);
+    (void)freopen("NUL", "w", stderr);
+}
+
+HANDLE acquire_daemon_single_instance() {
+    HANDLE hMtx = CreateMutexW(nullptr, TRUE, L"Local\\StarCopyDaemonInstanceV1");
+    if (hMtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hMtx);
+        return nullptr;
+    }
+    return hMtx;
+}
 
 std::wstring exe_full_path() {
     wchar_t buf[MAX_PATH] = {};
@@ -77,6 +113,16 @@ sc::CopyMode parse_mode_str(const std::wstring& m, bool& ok) {
     if (m == L"delete") return sc::CopyMode::Delete;
     ok = false;
     return sc::CopyMode::Force;
+}
+
+sc::ConflictPolicy parse_conflict_str(const std::wstring& c, bool& ok) {
+    ok = true;
+    if (c.empty() || c == L"overwrite" || c == L"replace") return sc::ConflictPolicy::Overwrite;
+    if (c == L"skip" || c == L"noover") return sc::ConflictPolicy::Skip;
+    if (c == L"newer") return sc::ConflictPolicy::Newer;
+    if (c == L"rename" || c == L"keep-both" || c == L"keepboth") return sc::ConflictPolicy::Rename;
+    ok = false;
+    return sc::ConflictPolicy::Overwrite;
 }
 
 sc::PostCopyAction parse_after_str(const std::wstring& a) {
@@ -191,9 +237,9 @@ int release_shell_integration(bool all_users) {
 }
 
 int install_hook_startup() {
-    std::wstring cmd = L"\"" + exe_full_path() + L"\" --daemon --hook --peer --silent";
+    std::wstring cmd = L"\"" + exe_full_path() + L"\" --daemon --hook --peer --silent --hide-console";
     if (!set_reg_sz(HKEY_CURRENT_USER, kRunKey, kRunValueName, cmd)) return 1;
-    wprintf(L"[StarCopy] Logon daemon + Explorer Ctrl+V hook + LAN Peer registered:\n  %ls\n", cmd.c_str());
+    wprintf(L"[StarCopy] Logon daemon + Explorer Ctrl+V hook + LAN Peer registered (auto-close console enabled):\n  %ls\n", cmd.c_str());
     return 0;
 }
 
@@ -207,16 +253,37 @@ int release_hook_startup() {
     return 0;
 }
 
+int print_themes() {
+    std::wstring active = sc::load_saved_theme_id();
+    const auto& resolved = sc::resolve_theme(active);
+    wprintf(L"StarCopy v%ls UI Themes (Active default: %ls -> %ls)\n\n",
+            kStarCopyVersion, active.c_str(), resolved.display_name);
+    for (const auto& c : sc::list_theme_choices()) {
+        bool is_cur = (c.id == active);
+        wprintf(L"  %lc %-18ls  %-24ls  [%ls]\n",
+                is_cur ? L'*' : L' ', c.id.c_str(), c.display_name.c_str(), c.category.c_str());
+    }
+    wprintf(L"\nSet default:  StarCopy.exe --set-theme=teracopy-dark\n");
+    wprintf(L"Live preview: StarCopy.exe --preview-theme=teracopy-dark\n");
+    return 0;
+}
+
 int print_status() {
     const auto& io = sc::IoRingApi::get();
     auto ci = sc::query_code_integrity_status();
-    wprintf(L"StarCopy v%ls (%ls native C++20/Win32 - QD=4/8 IOCP + IoRing + LAN Peer + TrustedInstaller + Shims)\n",
+    std::wstring saved_theme = sc::load_saved_theme_id();
+    const auto& resolved_theme = sc::resolve_theme(saved_theme);
+    wprintf(L"StarCopy v%ls (%ls native C++20/Win32 - QD=4/8 IOCP + IoRing + LAN Peer + TrustedInstaller + Themes)\n",
             kStarCopyVersion, kStarCopyArchTag);
     wprintf(L"  Process Privileges    : %ls\n", sc::is_process_elevated() ? L"Administrator (elevated; --trusted-installer ready)" : L"Standard User");
     wprintf(L"  Windows 11 IoRing API : %ls\n", io.available ? L"AVAILABLE (enabled)" : L"unavailable (IOCP fallback)");
     wprintf(L"  Code Integrity / HVCI : CI=%ls  TestSign=%ls  HVCI=%ls\n",
             ci.ci_enabled ? L"ON" : L"OFF", ci.test_signing ? L"ON" : L"OFF", ci.hvci_umci ? L"ON" : L"OFF");
-    wprintf(L"  Windows Theme         : %ls\n", sc::windows_uses_light_theme() ? L"Light (auto-follow)" : L"Dark (auto-follow)");
+    wprintf(L"  UI Theme              : %ls (%ls, Windows=%ls)\n",
+            saved_theme.c_str(), resolved_theme.display_name,
+            sc::windows_uses_light_theme() ? L"Light" : L"Dark");
+    wprintf(L"  Auto-Close Console    : ON (auto-closes cmd window on daemon/hook/peer/standalone UI startup)\n");
+    wprintf(L"  Transfer History Log  : %ls\n", sc::history_log_path().c_str());
 
     std::wstring val;
     std::wstring fop_inproc = std::wstring(L"Software\\Classes\\CLSID\\") + kClsidFileOperation + L"\\InProcServer32";
@@ -351,24 +418,32 @@ void handle_pipe_client(HANDLE hPipe) {
 
 void print_usage() {
     wprintf(
-        L"StarCopy v%ls (%ls) - FastCopy-class Engine, Shell Drop-In, Network, MTP & Device-to-Disk\n\n"
+        L"StarCopy v%ls (%ls) - FastCopy-class Engine, Shell Drop-In, Themes, Network, MTP & Device-to-Disk\n\n"
         L"Usage:\n"
         L"  StarCopy.exe [options] <src|starcopy://...|mtp://...> <dst|starcopy://...|mtp://...>\n"
         L"  StarCopy.exe --devices                        List local/USB/SD/network disks & MTP phones/cameras\n"
         L"  StarCopy.exe --mtp-ls mtp://0/[path]          Browse folders & files on a connected MTP device\n"
         L"  StarCopy.exe --offload <dev_or_mtp> <dst>     Incremental verified Device-to-Disk offload\n"
-        L"  StarCopy.exe --daemon [--hook] [--peer] [--silent]\n"
+        L"  StarCopy.exe --daemon [--hook] [--peer] [--silent] [--hide-console|--keep-console]\n"
+        L"  StarCopy.exe --list-themes                    List all 12 built-in themes (TeraCopy, FastCopy, Fluent, Nord, Dracula...)\n"
+        L"  StarCopy.exe --set-theme=<id>                 Set persistent default UI theme (e.g. teracopy-dark, teracopy-classic)\n"
+        L"  StarCopy.exe --preview-theme[=<id>]           Launch interactive live theme preview UI\n"
+        L"  StarCopy.exe --history[=N]                    Show last N completed transfers from history.log\n"
         L"  StarCopy.exe --shim=robocopy|xcopy <args...>  Run StarCopy with robocopy/xcopy CLI syntax\n"
         L"  StarCopy.exe --install-shell | --release-shell [--all-users]  (x64 + WOW6432Node x86 + XP hook)\n"
         L"  StarCopy.exe --install-cli-shims | --release-cli-shims        (Safe PATH robocopy/xcopy shims)\n"
-        L"  StarCopy.exe --install-hook  | --release-hook                 (Explorer Ctrl+V hook + daemon)\n"
+        L"  StarCopy.exe --install-hook  | --release-hook                 (Explorer Ctrl+V hook + daemon, auto-closes console)\n"
         L"  StarCopy.exe --inspect-system-binary --target=windows.storage|shell32|robocopy|xcopy\n"
         L"  StarCopy.exe --generate-proxy-def    --target=windows.storage|shell32 [--out=<dir>]\n"
         L"  StarCopy.exe --replace-system-binary --target=... [--proxy-dll=<p>] [--dry-run] [--force]\n"
         L"  StarCopy.exe --restore-system-binary --target=...\n"
         L"  StarCopy.exe --peers | --hash=sha256|xxh64 | --hash-check=<f> | --export-integrations | --status\n\n"
-        L"Copy Options:\n"
+        L"Copy & UI Options:\n"
         L"  --mode=force|diff-newer|diff-sizedate|diff-noover|sync|move|delete\n"
+        L"  --conflict=overwrite|skip|newer|rename        (rename = TeraCopy-style Keep Both 'file (2).ext')\n"
+        L"  --theme=<id>             Override UI theme for this transfer (teracopy-dark, teracopy-classic, teracopy-pro...)\n"
+        L"  --topmost / --compact    Pin progress window Always-On-Top / Start in Compact Mini-Mode\n"
+        L"  --log=<file>             Append transfer summary report to custom log file\n"
         L"  --include=\"*.iso;*.wim\"  --exclude=\"node_modules;.git;*.tmp\"\n"
         L"  --preset=<name>          --save-preset=<name>   --list-presets\n"
         L"  --trusted-installer      (--ti) Impersonate NT SERVICE\\TrustedInstaller + SeBackup/SeRestore\n"
@@ -417,7 +492,34 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
 
-    if (argc < 2) { print_usage(); return 0; }
+    // Immediate startup scan: auto-close console window for background daemon/hook/peer or standalone GUI launches!
+    {
+        bool pre_bg = false, pre_hide = false, pre_keep = false, pre_gui = false;
+        for (int i = 1; i < argc; ++i) {
+            std::wstring a = argv[i];
+            if (a == L"--daemon" || a == L"--hook" || a == L"--peer") pre_bg = true;
+            else if (a == L"--hide-console" || a == L"--auto-close-console") pre_hide = true;
+            else if (a == L"--keep-console" || a == L"--console") pre_keep = true;
+            else if (a == L"--ui" || a == L"--demo-ui" || a == L"--preview-theme" || a.rfind(L"--preview-theme=", 0) == 0) pre_gui = true;
+        }
+        if (!pre_keep) {
+            if (pre_bg || pre_hide) {
+                auto_close_console_on_startup(true);
+            } else if (pre_gui) {
+                auto_close_console_on_startup(false); // Closes auto-spawned cmd window, keeps interactive terminal intact
+            }
+        }
+    }
+
+    if (argc < 2) {
+        // If double-clicked directly from Explorer (sole console owner), auto-close cmd and open interactive Theme Preview!
+        if (is_sole_console_owner() && GetConsoleWindow() != nullptr) {
+            auto_close_console_on_startup(true);
+            return sc::run_theme_preview_demo(sc::load_saved_theme_id());
+        }
+        print_usage();
+        return 0;
+    }
 
     // Explicit --shim=robocopy / --shim=xcopy prefix forwards all remaining arguments verbatim
     {
@@ -431,13 +533,19 @@ int wmain(int argc, wchar_t** argv) {
 
     sc::CopyOptions opts;
     std::wstring mode_str = L"force";
+    std::wstring conflict_str = L"overwrite";
     std::wstring include_str, exclude_str, after_str = L"none";
     std::wstring preset_load, preset_save;
     std::wstring hash_algo, hash_out, hash_check;
     std::wstring sys_target = L"windows.storage", proxy_dll_path, test_root;
+    std::wstring theme_override, set_theme_val, shot_bmp_path, custom_log_path;
     bool daemon = false, hook = false, peer = false, list_peers = false;
     bool list_devices = false, mtp_ls = false, offload_mode = false, mode_explicit = false;
     bool show_ui = false, notify = false, list_presets_flag = false;
+    bool list_themes_flag = false, preview_theme_flag = false;
+    bool show_history = false;
+    size_t history_count = 20;
+    bool ui_topmost = false, ui_compact = false;
     bool install_shell = false, release_shell = false;
     bool install_hook = false, release_hook = false;
     bool install_shims = false, release_shims = false;
@@ -460,6 +568,18 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--offload") offload_mode = true;
         else if (a == L"--ui") show_ui = true;
         else if (a == L"--notify") notify = true;
+        else if (a == L"--topmost" || a == L"--always-on-top") ui_topmost = true;
+        else if (a == L"--compact" || a == L"--mini") ui_compact = true;
+        else if (a == L"--hide-console" || a == L"--auto-close-console" || a == L"--keep-console" || a == L"--console") { /* handled above */ }
+        else if (a == L"--list-themes") list_themes_flag = true;
+        else if (a == L"--preview-theme" || a == L"--demo-ui") preview_theme_flag = true;
+        else if (a.rfind(L"--preview-theme=", 0) == 0) { preview_theme_flag = true; theme_override = a.substr(16); }
+        else if (a.rfind(L"--theme=", 0) == 0) theme_override = a.substr(8);
+        else if (a.rfind(L"--set-theme=", 0) == 0) set_theme_val = a.substr(12);
+        else if (a.rfind(L"--shot-bmp=", 0) == 0) { preview_theme_flag = true; shot_bmp_path = a.substr(11); }
+        else if (a == L"--history") show_history = true;
+        else if (a.rfind(L"--history=", 0) == 0) { show_history = true; int n = _wtoi(a.c_str() + 10); if (n > 0) history_count = static_cast<size_t>(n); }
+        else if (a.rfind(L"--log=", 0) == 0) custom_log_path = a.substr(6);
         else if (a == L"--install-shell") install_shell = true;
         else if (a == L"--release-shell") release_shell = true;
         else if (a == L"--install-hook") install_hook = true;
@@ -503,6 +623,12 @@ int wmain(int argc, wchar_t** argv) {
         else if (a.rfind(L"--proxy-dll=", 0) == 0) proxy_dll_path = a.substr(12);
         else if (a.rfind(L"--test-root=", 0) == 0) test_root = a.substr(12);
         else if (a.rfind(L"--after=", 0) == 0) { after_str = a.substr(8); opts.after_action = parse_after_str(after_str); }
+        else if (a.rfind(L"--conflict=", 0) == 0) {
+            conflict_str = a.substr(11);
+            bool ok = false;
+            opts.conflict = parse_conflict_str(conflict_str, ok);
+            if (!ok) { fwprintf(stderr, L"Unknown conflict policy: %ls (use overwrite|skip|newer|rename)\n", conflict_str.c_str()); return 2; }
+        }
         else if (a.rfind(L"--mode=", 0) == 0) {
             mode_str = a.substr(7);
             mode_explicit = true;
@@ -513,6 +639,28 @@ int wmain(int argc, wchar_t** argv) {
             positional.push_back(a);
         }
     }
+
+    if (list_themes_flag) return print_themes();
+    if (!set_theme_val.empty()) {
+        std::wstring norm = sc::normalize_theme_id(set_theme_val);
+        if (!sc::is_valid_theme_id(norm)) {
+            fwprintf(stderr, L"[StarCopy] Unknown theme '%ls'. Run --list-themes to see available themes.\n", set_theme_val.c_str());
+            return 2;
+        }
+        sc::save_default_theme_id(norm);
+        const auto& resolved = sc::resolve_theme(norm);
+        wprintf(L"[StarCopy] Default UI theme set to '%ls' (%ls).\n", norm.c_str(), resolved.display_name);
+        if (!preview_theme_flag && positional.empty()) return 0;
+    }
+    if (preview_theme_flag) {
+        std::wstring tid = theme_override.empty() ? sc::load_saved_theme_id() : theme_override;
+        if (!sc::is_valid_theme_id(tid)) {
+            fwprintf(stderr, L"[StarCopy] Unknown theme '%ls'. Run --list-themes.\n", tid.c_str());
+            return 2;
+        }
+        return sc::run_theme_preview_demo(tid, shot_bmp_path, ui_topmost, ui_compact);
+    }
+    if (show_history) return sc::print_transfer_history(history_count);
 
     if (status) return print_status();
     if (list_devices) return sc::print_connected_devices();
@@ -563,6 +711,8 @@ int wmain(int argc, wchar_t** argv) {
         pc.hardlinks = opts.preserve_hardlinks;
         pc.limit_mbps = opts.limit_mbps;
         pc.after = after_str;
+        pc.conflict = conflict_str;
+        pc.theme = theme_override;
         if (!sc::save_preset(preset_save, pc)) { fwprintf(stderr, L"Failed to save preset.\n"); return 1; }
         wprintf(L"[StarCopy] Saved preset '%ls' -> %ls\n", preset_save.c_str(), sc::presets_ini_path().c_str());
         if (positional.size() < 2) return 0;
@@ -572,6 +722,11 @@ int wmain(int argc, wchar_t** argv) {
         if (!sc::load_preset(preset_load, pc)) { fwprintf(stderr, L"Preset not found: %ls\n", preset_load.c_str()); return 1; }
         bool ok = false;
         opts.mode = parse_mode_str(pc.mode, ok);
+        if (conflict_str == L"overwrite" && !pc.conflict.empty()) {
+            bool cok = false;
+            opts.conflict = parse_conflict_str(pc.conflict, cok);
+        }
+        if (theme_override.empty() && !pc.theme.empty()) theme_override = pc.theme;
         if (include_str.empty()) include_str = pc.include_spec;
         if (exclude_str.empty()) exclude_str = pc.exclude_spec;
         opts.verify             |= pc.verify;
@@ -600,13 +755,19 @@ int wmain(int argc, wchar_t** argv) {
 
     // Background modes (--daemon, --hook, --peer can all run together in ONE process!)
     if (peer && !daemon && !hook) return sc::run_peer_server(peer_port, opts.silent);
-    if (hook) {
-        if (peer) std::thread([peer_port, s = opts.silent]() { sc::run_peer_server(peer_port, s); }).detach();
-        return sc::run_explorer_paste_hook(daemon, opts.silent);
-    }
-    if (daemon) {
-        if (peer) std::thread([peer_port, s = opts.silent]() { sc::run_peer_server(peer_port, s); }).detach();
-        return sc::run_daemon_loop(opts.silent);
+    if (hook || daemon) {
+        HANDLE hSingle = acquire_daemon_single_instance();
+        if (!hSingle) return 0; // Another StarCopy daemon instance is already active
+        int rc = 0;
+        if (hook) {
+            if (peer) std::thread([peer_port, s = opts.silent]() { sc::run_peer_server(peer_port, s); }).detach();
+            rc = sc::run_explorer_paste_hook(daemon, opts.silent);
+        } else {
+            if (peer) std::thread([peer_port, s = opts.silent]() { sc::run_peer_server(peer_port, s); }).detach();
+            rc = sc::run_daemon_loop(opts.silent);
+        }
+        CloseHandle(hSingle);
+        return rc;
     }
 
     if (opts.mode == sc::CopyMode::Delete) {
@@ -635,7 +796,7 @@ int wmain(int argc, wchar_t** argv) {
         std::atomic<uint32_t> live_limit{opts.limit_mbps};
         std::unique_ptr<sc::ProgressWindow> ui;
         if (show_ui && !opts.silent) {
-            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - MTP Device to Disk", L"Offloading " + positional[0] + L" -> " + dst, dst, &cancel, &pause, true, &live_limit, nullptr, opts.after_action);
+            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - MTP Device to Disk", L"Offloading " + positional[0] + L" -> " + dst, dst, &cancel, &pause, true, &live_limit, nullptr, opts.after_action, theme_override, ui_topmost, ui_compact);
             ui->start();
         }
         auto res = sc::mtp_pull_to_disk(mtp_src, dst, opts,
@@ -643,6 +804,7 @@ int wmain(int argc, wchar_t** argv) {
             &cancel, &live_limit);
         sc::PostCopyAction final_after = ui ? ui->selected_post_action() : opts.after_action;
         if (ui) { ui->finish(res); ui->close_and_join(); }
+        sc::append_transfer_history({L"mtp-pull", positional[0], dst, res.files_copied, res.files_skipped, res.bytes_copied, res.elapsed_ms, res.errors, res.verified_ok, res.verified_fail}, custom_log_path);
         if (!opts.silent) {
             double sec = static_cast<double>(std::max<uint64_t>(res.elapsed_ms, 1)) / 1000.0;
             double mb = static_cast<double>(res.bytes_copied) / (1024.0 * 1024.0);
@@ -661,13 +823,14 @@ int wmain(int argc, wchar_t** argv) {
         std::atomic<uint32_t> live_limit{opts.limit_mbps};
         std::unique_ptr<sc::ProgressWindow> ui;
         if (show_ui && !opts.silent) {
-            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - Disk to MTP Device", L"Sending to " + dst, L"", &cancel, &pause, true, &live_limit);
+            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - Disk to MTP Device", L"Sending to " + dst, L"", &cancel, &pause, true, &live_limit, nullptr, sc::PostCopyAction::None, theme_override, ui_topmost, ui_compact);
             ui->start();
         }
         auto res = sc::mtp_push_from_disk(positional, mtp_dst, opts,
             ui ? sc::LiveProgressCallback{[&](const sc::LiveProgress& lp) { ui->update(lp); }} : sc::LiveProgressCallback{},
             &cancel, &live_limit);
         if (ui) { ui->finish(res); ui->close_and_join(); }
+        sc::append_transfer_history({L"mtp-push", positional[0], dst, res.files_copied, res.files_skipped, res.bytes_copied, res.elapsed_ms, res.errors, res.verified_ok, res.verified_fail}, custom_log_path);
         if (!opts.silent) {
             double sec = static_cast<double>(std::max<uint64_t>(res.elapsed_ms, 1)) / 1000.0;
             double mb = static_cast<double>(res.bytes_copied) / (1024.0 * 1024.0);
@@ -685,7 +848,7 @@ int wmain(int argc, wchar_t** argv) {
         std::atomic<uint32_t> live_limit{opts.limit_mbps};
         std::unique_ptr<sc::ProgressWindow> ui;
         if (show_ui && !opts.silent) {
-            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - LAN Peer Pull", L"Pulling from " + positional[0] + L" -> " + dst, dst, &cancel, &pause, true, &live_limit, nullptr, opts.after_action);
+            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - LAN Peer Pull", L"Pulling from " + positional[0] + L" -> " + dst, dst, &cancel, &pause, true, &live_limit, nullptr, opts.after_action, theme_override, ui_topmost, ui_compact);
             ui->start();
         }
         auto st = sc::pull_from_peer(peer_src, dst,
@@ -702,6 +865,7 @@ int wmain(int argc, wchar_t** argv) {
             ui->finish(fake);
             ui->close_and_join();
         }
+        sc::append_transfer_history({L"peer-pull", positional[0], dst, st.files_sent, 0, st.bytes_logical, st.elapsed_ms, st.errors, 0, 0}, custom_log_path);
         if (!opts.silent) {
             double sec = static_cast<double>(std::max<uint64_t>(st.elapsed_ms, 1)) / 1000.0;
             double mb_log = static_cast<double>(st.bytes_logical) / (1024.0 * 1024.0);
@@ -720,7 +884,7 @@ int wmain(int argc, wchar_t** argv) {
         std::atomic<uint32_t> live_limit{opts.limit_mbps};
         std::unique_ptr<sc::ProgressWindow> ui;
         if (show_ui && !opts.silent) {
-            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - LAN Peer Push", L"Sending to " + dst, L"", &cancel, &pause, true, &live_limit);
+            ui = std::make_unique<sc::ProgressWindow>(L"StarCopy - LAN Peer Push", L"Sending to " + dst, L"", &cancel, &pause, true, &live_limit, nullptr, sc::PostCopyAction::None, theme_override, ui_topmost, ui_compact);
             ui->start();
         }
         auto st = sc::push_to_peer(positional, peer_target,
@@ -736,6 +900,7 @@ int wmain(int argc, wchar_t** argv) {
             ui->finish(fake);
             ui->close_and_join();
         }
+        sc::append_transfer_history({L"peer-push", positional[0], dst, st.files_sent, 0, st.bytes_logical, st.elapsed_ms, st.errors, 0, 0}, custom_log_path);
         if (!opts.silent) {
             double sec = static_cast<double>(std::max<uint64_t>(st.elapsed_ms, 1)) / 1000.0;
             double mb_log = static_cast<double>(st.bytes_logical) / (1024.0 * 1024.0);
@@ -752,7 +917,7 @@ int wmain(int argc, wchar_t** argv) {
     if (show_ui && !opts.silent) {
         std::wstring title = (opts.mode == sc::CopyMode::Move) ? L"StarCopy - Moving" : L"StarCopy - Copying";
         std::wstring sub = ((opts.mode == sc::CopyMode::Move) ? L"Moving to " : L"Copying to ") + dst;
-        ui = std::make_unique<sc::ProgressWindow>(title, sub, dst, &cancel, &pause, true, &live_limit, &run_now, opts.after_action);
+        ui = std::make_unique<sc::ProgressWindow>(title, sub, dst, &cancel, &pause, true, &live_limit, &run_now, opts.after_action, theme_override, ui_topmost, ui_compact);
         ui->start();
     }
 
@@ -783,6 +948,8 @@ int wmain(int argc, wchar_t** argv) {
             (res.errors == 0) ? L"StarCopy complete" : L"StarCopy finished with errors",
             body, (res.errors == 0) ? NIIF_INFO : NIIF_ERROR);
     }
+
+    sc::append_transfer_history({mode_str, positional[0], dst, res.files_copied, res.files_skipped, res.bytes_copied, res.elapsed_ms, res.errors, res.verified_ok, res.verified_fail}, custom_log_path);
 
     if (!opts.silent) {
         double sec = static_cast<double>(std::max<uint64_t>(res.elapsed_ms, 1)) / 1000.0;

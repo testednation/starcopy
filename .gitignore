@@ -8,6 +8,7 @@ integrations/
 
 # Compiled binaries & installers (attach to GitHub Releases instead of committing)
 bin/
+dist/
 *.exe
 *.dll
 *.res

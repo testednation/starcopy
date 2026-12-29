@@ -4,7 +4,9 @@
 #include "trusted_installer.h"
 #include <shellapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <fstream>
 
 namespace sc {
 
@@ -20,10 +22,14 @@ constexpr int kBtnRetryId       = 1007;
 constexpr int kBtnUnlockRetryId = 1008;
 constexpr int kBtnCopyLogId     = 1009;
 constexpr int kBtnTiRetryId     = 1010;
+constexpr int kCmbThemeId       = 1011;
+constexpr int kBtnPinId         = 1012;
+constexpr int kBtnCompactId     = 1013;
 
 constexpr UINT kMsgRefresh = WM_APP + 10;
 constexpr UINT kMsgDone    = WM_APP + 11;
 constexpr UINT kMsgTray    = WM_APP + 12;
+constexpr UINT kMsgShot    = WM_APP + 13;
 constexpr UINT_PTR kTimerAutoClose = 42;
 std::atomic<UINT> g_next_tray_id{500};
 
@@ -84,11 +90,44 @@ void draw_round_box(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF 
                                : static_cast<HPEN>(GetStockObject(NULL_PEN));
     HGDIOBJ ob = SelectObject(hdc, br);
     HGDIOBJ op = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    if (radius <= 1) {
+        Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+    } else {
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    }
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     DeleteObject(br);
     if (border_px > 0) DeleteObject(pen);
+}
+
+bool save_hbitmap_to_bmp24(HDC hdc, HBITMAP hbmp, int w, int h, const std::wstring& path) {
+    if (!hbmp || w <= 0 || h <= 0) return false;
+    BITMAPINFOHEADER bi{};
+    bi.biSize = sizeof(bi);
+    bi.biWidth = w;
+    bi.biHeight = h; // bottom-up standard BMP
+    bi.biPlanes = 1;
+    bi.biBitCount = 24;
+    bi.biCompression = BI_RGB;
+    int stride = ((w * 3 + 3) & ~3);
+    DWORD img_bytes = static_cast<DWORD>(stride * h);
+    std::vector<uint8_t> pixels(img_bytes);
+    if (!GetDIBits(hdc, hbmp, 0, static_cast<UINT>(h), pixels.data(), reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS)) {
+        return false;
+    }
+
+    BITMAPFILEHEADER fh{};
+    fh.bfType = 0x4D42; // 'BM'
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + img_bytes;
+
+    std::ofstream ofs(wide_to_utf8(path), std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
+    ofs.write(reinterpret_cast<const char*>(&bi), sizeof(bi));
+    ofs.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    return ofs.good();
 }
 
 } // namespace
@@ -129,13 +168,20 @@ ProgressWindow::ProgressWindow(const std::wstring& title, const std::wstring& su
                                bool notify_on_complete,
                                std::atomic<uint32_t>* live_limit_mbps,
                                std::atomic<bool>* run_now_flag,
-                               PostCopyAction initial_after)
+                               PostCopyAction initial_after,
+                               const std::wstring& theme_id,
+                               bool start_topmost,
+                               bool start_compact)
     : title_(title), subtitle_(subtitle), dest_folder_(dest_folder),
       cancel_flag_(cancel_flag), pause_flag_(pause_flag),
       live_limit_mbps_(live_limit_mbps), run_now_flag_(run_now_flag),
       post_action_(static_cast<uint32_t>(initial_after)),
       notify_on_complete_(notify_on_complete),
-      light_theme_(windows_uses_light_theme()),
+      topmost_(start_topmost),
+      compact_mode_(start_compact),
+      theme_id_(theme_id.empty() ? load_saved_theme_id() : normalize_theme_id(theme_id)),
+      theme_(resolve_theme(theme_id_)),
+      theme_choices_(list_theme_choices()),
       tray_id_(g_next_tray_id.fetch_add(1, std::memory_order_relaxed)) {
     latest_.bottleneck_hint = L"Starting...";
 }
@@ -148,9 +194,17 @@ PostCopyAction ProgressWindow::selected_post_action() const {
     return static_cast<PostCopyAction>(post_action_.load(std::memory_order_relaxed));
 }
 
+std::wstring ProgressWindow::active_theme_id() const {
+    return theme_id_;
+}
+
+void ProgressWindow::set_auto_close_on_finish(bool enable) {
+    auto_close_on_finish_.store(enable, std::memory_order_relaxed);
+}
+
 void ProgressWindow::start() {
     ui_thread_ = std::thread(&ProgressWindow::ui_thread_main, this);
-    for (int i = 0; i < 60 && !ready_.load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < 80 && !ready_.load(std::memory_order_acquire); ++i) {
         Sleep(10);
     }
 }
@@ -162,7 +216,7 @@ void ProgressWindow::update(const LiveProgress& prog) {
         double mbps = static_cast<double>(prog.wire.speed_bps) / (1024.0 * 1024.0);
         speed_history_.push_back(mbps);
         if (speed_history_.size() > 64) speed_history_.pop_front();
-        if (mbps > peak_mbps_) peak_mbps_ = mbps * 1.15;
+        if (mbps > peak_mbps_) peak_mbps_ = mbps;
     }
     if (hwnd_) PostMessageW(hwnd_, kMsgRefresh, 0, 0);
 }
@@ -177,6 +231,7 @@ void ProgressWindow::finish(const CopyResult& res) {
         latest_.queued_waiting = false;
         latest_.wire.files_done = res.files_copied + res.files_skipped;
         latest_.wire.bytes_done = res.bytes_copied;
+        latest_.file_bytes_done = latest_.file_bytes_total;
         latest_.elapsed_ms = res.elapsed_ms;
         double sec = static_cast<double>(std::max<uint64_t>(res.elapsed_ms, 1)) / 1000.0;
         double mbps = (static_cast<double>(res.bytes_copied) / (1024.0 * 1024.0)) / sec;
@@ -193,6 +248,84 @@ void ProgressWindow::close_and_join() {
     if (ui_thread_.joinable()) ui_thread_.join();
 }
 
+void ProgressWindow::wait_until_closed() {
+    if (ui_thread_.joinable()) ui_thread_.join();
+}
+
+bool ProgressWindow::capture_bmp(const std::wstring& out_bmp_path) {
+    if (!hwnd_) return false;
+    {
+        std::lock_guard<std::mutex> g(mtx_);
+        pending_shot_path_ = out_bmp_path;
+    }
+    shot_ok_.store(false, std::memory_order_relaxed);
+    shot_done_.store(false, std::memory_order_release);
+    PostMessageW(hwnd_, kMsgShot, 0, 0);
+    for (int i = 0; i < 200 && !shot_done_.load(std::memory_order_acquire); ++i) {
+        Sleep(15);
+    }
+    return shot_ok_.load(std::memory_order_relaxed);
+}
+
+void ProgressWindow::apply_theme(const std::wstring& id, bool persist) {
+    theme_id_ = normalize_theme_id(id);
+    theme_ = resolve_theme(theme_id_);
+    if (persist) {
+        save_default_theme_id(theme_id_);
+    }
+    if (bg_brush_) { DeleteObject(bg_brush_); bg_brush_ = nullptr; }
+    if (list_bg_brush_) { DeleteObject(list_bg_brush_); list_bg_brush_ = nullptr; }
+    bg_brush_ = CreateSolidBrush(theme_.bg);
+    list_bg_brush_ = CreateSolidBrush(theme_.list_bg);
+
+    if (hwnd_) {
+        xp_apply_dwm_window_polish(hwnd_, theme_.is_dark);
+        relayout_controls();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        for (HWND c : {btn_open_, btn_run_now_, btn_pin_, btn_compact_, btn_pause_, btn_cancel_,
+                       btn_retry_, btn_unlock_retry_, btn_ti_retry_, btn_copy_log_, list_errors_}) {
+            if (c) InvalidateRect(c, nullptr, TRUE);
+        }
+        UpdateWindow(hwnd_);
+    }
+}
+
+void ProgressWindow::relayout_controls() {
+    if (!hwnd_) return;
+    int dual_extra = theme_.show_dual_bar ? 22 : 0;
+    int base_h = compact_mode_ ? (248 + dual_extra) : (366 + dual_extra);
+    int total_h = drawer_expanded_ ? (base_h + 162) : base_h;
+
+    int row1_y = compact_mode_ ? (130 + dual_extra) : (246 + dual_extra);
+    int row2_y = compact_mode_ ? (164 + dual_extra) : (280 + dual_extra);
+
+    RECT wr{};
+    GetWindowRect(hwnd_, &wr);
+    SetWindowPos(hwnd_, topmost_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 wr.left, wr.top, S(616), S(total_h), SWP_NOACTIVATE);
+
+    if (cmb_limit_)   MoveWindow(cmb_limit_,   S(16),  S(row1_y), S(146), S(200), TRUE);
+    if (cmb_after_)   MoveWindow(cmb_after_,   S(170), S(row1_y), S(164), S(200), TRUE);
+    if (cmb_theme_)   MoveWindow(cmb_theme_,   S(342), S(row1_y), S(242), S(260), TRUE);
+
+    if (btn_open_)    MoveWindow(btn_open_,    S(16),  S(row2_y), S(98),  S(30), TRUE);
+    if (btn_run_now_) MoveWindow(btn_run_now_, S(122), S(row2_y), S(82),  S(30), TRUE);
+    if (btn_pin_)     MoveWindow(btn_pin_,     S(212), S(row2_y), S(78),  S(30), TRUE);
+    if (btn_compact_) MoveWindow(btn_compact_, S(298), S(row2_y), S(82),  S(30), TRUE);
+    if (btn_pause_)   MoveWindow(btn_pause_,   S(392), S(row2_y), S(90),  S(30), TRUE);
+    if (btn_cancel_)  MoveWindow(btn_cancel_,  S(490), S(row2_y), S(94),  S(30), TRUE);
+
+    if (drawer_expanded_) {
+        int list_y = row2_y + 40;
+        int err_btn_y = list_y + 120;
+        if (list_errors_)      MoveWindow(list_errors_,      S(16),  S(list_y),    S(568), S(112), TRUE);
+        if (btn_retry_)        MoveWindow(btn_retry_,        S(16),  S(err_btn_y), S(104), S(30),  TRUE);
+        if (btn_unlock_retry_) MoveWindow(btn_unlock_retry_, S(128), S(err_btn_y), S(118), S(30),  TRUE);
+        if (btn_ti_retry_)     MoveWindow(btn_ti_retry_,     S(254), S(err_btn_y), S(198), S(30),  TRUE);
+        if (btn_copy_log_)     MoveWindow(btn_copy_log_,     S(460), S(err_btn_y), S(124), S(30),  TRUE);
+    }
+}
+
 void ProgressWindow::draw_owner_button(const DRAWITEMSTRUCT* dis) {
     if (!dis) return;
     HDC hdc = dis->hDC;
@@ -205,43 +338,52 @@ void ProgressWindow::draw_owner_button(const DRAWITEMSTRUCT* dis) {
     bool done = false;
     { std::lock_guard<std::mutex> g(mtx_); done = finished_; }
 
-    COLORREF cBg     = light_theme_ ? RGB(245, 247, 251) : RGB(18, 22, 30);
-    COLORREF cFill   = light_theme_ ? RGB(255, 255, 255) : RGB(33, 40, 54);
-    COLORREF cBorder = light_theme_ ? RGB(203, 213, 225) : RGB(56, 68, 89);
-    COLORREF cText   = light_theme_ ? RGB(24, 32, 44)    : RGB(236, 242, 250);
+    COLORREF cBg     = theme_.bg;
+    COLORREF cFill   = theme_.btn_bg;
+    COLORREF cBorder = theme_.btn_border;
+    COLORREF cText   = theme_.btn_text;
 
     if (id == kBtnRunNowId) {
-        cFill   = light_theme_ ? RGB(22, 163, 94) : RGB(28, 158, 92);
-        cBorder = light_theme_ ? RGB(16, 132, 76) : RGB(52, 211, 134);
-        cText   = RGB(255, 255, 255);
+        cFill   = theme_.btn_primary_bg;
+        cBorder = theme_.btn_primary_border;
+        cText   = theme_.btn_primary_text;
+    } else if (id == kBtnPinId && topmost_) {
+        cFill   = theme_.btn_primary_bg;
+        cBorder = theme_.btn_primary_border;
+        cText   = theme_.btn_primary_text;
+    } else if (id == kBtnCompactId && compact_mode_) {
+        cFill   = theme_.info_bg;
+        cBorder = theme_.info;
+        cText   = theme_.info;
     } else if (id == kBtnTiRetryId) {
-        cFill   = light_theme_ ? RGB(124, 58, 237) : RGB(109, 40, 217);
-        cBorder = light_theme_ ? RGB(109, 40, 217) : RGB(157, 114, 246);
+        cFill   = theme_.is_dark ? RGB(109, 40, 217) : RGB(124, 58, 237);
+        cBorder = theme_.is_dark ? RGB(157, 114, 246) : RGB(109, 40, 217);
         cText   = RGB(255, 255, 255);
     } else if (id == kBtnCancelId && !done) {
-        cFill   = light_theme_ ? RGB(254, 242, 242) : RGB(78, 30, 36);
-        cBorder = light_theme_ ? RGB(248, 113, 113) : RGB(185, 68, 76);
-        cText   = light_theme_ ? RGB(185, 28, 28)   : RGB(255, 212, 215);
+        cFill   = theme_.btn_cancel_bg;
+        cBorder = theme_.btn_cancel_border;
+        cText   = theme_.btn_cancel_text;
     }
 
     if (pressed) {
-        cFill = light_theme_
+        cFill = !theme_.is_dark
             ? RGB(std::max(0, GetRValue(cFill) - 18), std::max(0, GetGValue(cFill) - 18), std::max(0, GetBValue(cFill) - 18))
             : RGB(std::min(255, GetRValue(cFill) + 18), std::min(255, GetGValue(cFill) + 18), std::min(255, GetBValue(cFill) + 18));
     }
     if (disabled) {
-        cFill   = light_theme_ ? RGB(236, 240, 246) : RGB(26, 31, 41);
-        cBorder = light_theme_ ? RGB(218, 224, 234) : RGB(42, 49, 63);
-        cText   = light_theme_ ? RGB(148, 163, 184) : RGB(96, 108, 128);
+        cFill   = !theme_.is_dark ? RGB(236, 240, 246) : RGB(26, 31, 41);
+        cBorder = !theme_.is_dark ? RGB(218, 224, 234) : RGB(42, 49, 63);
+        cText   = !theme_.is_dark ? RGB(148, 163, 184) : RGB(96, 108, 128);
     } else if (focused) {
-        cBorder = light_theme_ ? RGB(37, 99, 235) : RGB(96, 165, 250);
+        cBorder = theme_.accent;
     }
 
     HBRUSH bgBr = CreateSolidBrush(cBg);
     FillRect(hdc, &rc, bgBr);
     DeleteObject(bgBr);
 
-    draw_round_box(hdc, rc, S(8), cFill, cBorder, 1);
+    int rad = std::max(2, S(std::min(theme_.corner_radius, 8)));
+    draw_round_box(hdc, rc, rad, cFill, cBorder, 1);
 
     wchar_t text[128] = {};
     GetWindowTextW(dis->hwndItem, text, 127);
@@ -363,22 +505,18 @@ void ProgressWindow::expand_error_drawer() {
     if (!hwnd_ || drawer_expanded_) return;
     drawer_expanded_ = true;
 
-    RECT wr{};
-    GetWindowRect(hwnd_, &wr);
-    SetWindowPos(hwnd_, nullptr, wr.left, wr.top, wr.right - wr.left, S(518), SWP_NOZORDER);
-
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     list_errors_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT,
-                                   S(16), S(314), S(564), S(112), hwnd_, reinterpret_cast<HMENU>(kListErrorsId), hInst, nullptr);
+                                   S(16), S(320), S(568), S(112), hwnd_, reinterpret_cast<HMENU>(kListErrorsId), hInst, nullptr);
     btn_retry_ = CreateWindowW(L"BUTTON", L"Retry Failed", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                               S(16), S(434), S(104), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnRetryId), hInst, nullptr);
+                               S(16), S(440), S(104), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnRetryId), hInst, nullptr);
     btn_unlock_retry_ = CreateWindowW(L"BUTTON", L"Unlock && Retry", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                      S(128), S(434), S(118), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnUnlockRetryId), hInst, nullptr);
+                                      S(128), S(440), S(118), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnUnlockRetryId), hInst, nullptr);
     btn_ti_retry_ = CreateWindowW(L"BUTTON", L"Retry as TrustedInstaller", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                  S(254), S(434), S(198), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnTiRetryId), hInst, nullptr);
+                                  S(254), S(440), S(198), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnTiRetryId), hInst, nullptr);
     btn_copy_log_ = CreateWindowW(L"BUTTON", L"Copy Log", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                  S(460), S(434), S(120), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnCopyLogId), hInst, nullptr);
+                                  S(460), S(440), S(124), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnCopyLogId), hInst, nullptr);
     if (ui_font_sm_) {
         SendMessageW(list_errors_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_sm_), TRUE);
     }
@@ -387,6 +525,8 @@ void ProgressWindow::expand_error_drawer() {
             SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
         }
     }
+
+    relayout_controls();
 
     std::lock_guard<std::mutex> g(mtx_);
     for (const auto& e : final_res_.error_list) {
@@ -492,7 +632,7 @@ void ProgressWindow::ui_thread_main() {
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     HICON hIcon = load_starcopy_icon(hInst);
-    static const wchar_t* kCls = L"StarCopyProgressWndV4";
+    static const wchar_t* kCls = L"StarCopyProgressWndV5";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &ProgressWindow::wnd_proc;
@@ -500,17 +640,20 @@ void ProgressWindow::ui_thread_main() {
     wc.hIcon = hIcon;
     wc.hIconSm = hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(light_theme_ ? RGB(245, 247, 251) : RGB(18, 22, 30));
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kCls;
     RegisterClassExW(&wc);
 
     dpi_ = xp_get_window_dpi(nullptr);
-    int w = S(612), h = S(356);
+    int dual_extra = theme_.show_dual_bar ? 22 : 0;
+    int init_h_px = compact_mode_ ? (248 + dual_extra) : (366 + dual_extra);
+    int w = S(616), h = S(init_h_px);
     int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
+    DWORD ex_style = WS_EX_APPWINDOW | (topmost_ ? WS_EX_TOPMOST : 0);
     hwnd_ = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        ex_style,
         kCls, title_.c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         sx, sy, w, h, nullptr, nullptr, hInst, this
@@ -518,11 +661,10 @@ void ProgressWindow::ui_thread_main() {
 
     if (hwnd_) {
         dpi_ = xp_get_window_dpi(hwnd_);
-        xp_apply_dwm_window_polish(hwnd_, !light_theme_);
-        SetWindowPos(hwnd_, nullptr, (GetSystemMetrics(SM_CXSCREEN) - S(612)) / 2,
-                     (GetSystemMetrics(SM_CYSCREEN) - S(356)) / 2, S(612), S(356), SWP_NOZORDER);
+        bg_brush_ = CreateSolidBrush(theme_.bg);
+        list_bg_brush_ = CreateSolidBrush(theme_.list_bg);
+        xp_apply_dwm_window_polish(hwnd_, theme_.is_dark);
 
-        list_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(13, 17, 24));
         ui_font_ = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
@@ -530,9 +672,9 @@ void ProgressWindow::ui_thread_main() {
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-        // Row 1 controls: live speed limit + post-copy action dropdowns
+        // Row 1 controls: live speed limit + post-copy action + live Theme selector!
         cmb_limit_ = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                   S(16), S(240), S(162), S(180), hwnd_, reinterpret_cast<HMENU>(kCmbLimitId), hInst, nullptr);
+                                   S(16), S(246), S(146), S(200), hwnd_, reinterpret_cast<HMENU>(kCmbLimitId), hInst, nullptr);
         for (const auto* lbl : kLimitLabels) SendMessageW(cmb_limit_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl));
         int lim_sel = 0;
         if (live_limit_mbps_) {
@@ -542,25 +684,45 @@ void ProgressWindow::ui_thread_main() {
         SendMessageW(cmb_limit_, CB_SETCURSEL, lim_sel, 0);
 
         cmb_after_ = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                   S(186), S(240), S(184), S(180), hwnd_, reinterpret_cast<HMENU>(kCmbAfterId), hInst, nullptr);
+                                   S(170), S(246), S(164), S(200), hwnd_, reinterpret_cast<HMENU>(kCmbAfterId), hInst, nullptr);
         for (const auto* lbl : kAfterLabels) SendMessageW(cmb_after_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl));
         SendMessageW(cmb_after_, CB_SETCURSEL, static_cast<WPARAM>(post_action_.load()), 0);
 
+        cmb_theme_ = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                   S(342), S(246), S(242), S(260), hwnd_, reinterpret_cast<HMENU>(kCmbThemeId), hInst, nullptr);
+        int theme_sel = 0;
+        for (size_t i = 0; i < theme_choices_.size(); ++i) {
+            std::wstring label = L"Theme: " + theme_choices_[i].display_name;
+            SendMessageW(cmb_theme_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (theme_choices_[i].id == theme_id_) theme_sel = static_cast<int>(i);
+        }
+        SendMessageW(cmb_theme_, CB_SETCURSEL, theme_sel, 0);
+
         // Row 2 owner-drawn rounded buttons
         btn_open_ = CreateWindowW(L"BUTTON", L"Open Folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                  S(16), S(274), S(106), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnOpenId), hInst, nullptr);
+                                  S(16), S(280), S(98), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnOpenId), hInst, nullptr);
         btn_run_now_ = CreateWindowW(L"BUTTON", L"Run Now", WS_CHILD | BS_OWNERDRAW,
-                                     S(130), S(274), S(90), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnRunNowId), hInst, nullptr);
+                                     S(122), S(280), S(82), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnRunNowId), hInst, nullptr);
+        btn_pin_ = CreateWindowW(L"BUTTON", topmost_ ? L"Pinned" : L"Pin Top", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                 S(212), S(280), S(78), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnPinId), hInst, nullptr);
+        btn_compact_ = CreateWindowW(L"BUTTON", compact_mode_ ? L"Full UI" : L"Compact", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                     S(298), S(280), S(82), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnCompactId), hInst, nullptr);
         btn_pause_ = CreateWindowW(L"BUTTON", L"Pause", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                   S(392), S(274), S(90), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnPauseId), hInst, nullptr);
+                                   S(392), S(280), S(90), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnPauseId), hInst, nullptr);
         btn_cancel_ = CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                    S(490), S(274), S(90), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnCancelId), hInst, nullptr);
+                                    S(490), S(280), S(94), S(30), hwnd_, reinterpret_cast<HMENU>(kBtnCancelId), hInst, nullptr);
 
         if (ui_font_) {
-            for (HWND c : {cmb_limit_, cmb_after_, btn_open_, btn_run_now_, btn_pause_, btn_cancel_}) {
+            for (HWND c : {cmb_limit_, cmb_after_, cmb_theme_, btn_open_, btn_run_now_, btn_pin_, btn_compact_, btn_pause_, btn_cancel_}) {
                 SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
             }
         }
+
+        relayout_controls();
+        SetWindowPos(hwnd_, topmost_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     (GetSystemMetrics(SM_CXSCREEN) - S(616)) / 2,
+                     (GetSystemMetrics(SM_CYSCREEN) - S(init_h_px)) / 2,
+                     S(616), S(init_h_px), SWP_NOACTIVATE);
 
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -597,6 +759,7 @@ void ProgressWindow::ui_thread_main() {
 #endif
     if (ui_font_) { DeleteObject(ui_font_); ui_font_ = nullptr; }
     if (ui_font_sm_) { DeleteObject(ui_font_sm_); ui_font_sm_ = nullptr; }
+    if (bg_brush_) { DeleteObject(bg_brush_); bg_brush_ = nullptr; }
     if (list_bg_brush_) { DeleteObject(list_bg_brush_); list_bg_brush_ = nullptr; }
     hwnd_ = nullptr;
     CoUninitialize();
@@ -617,10 +780,89 @@ LRESULT CALLBACK ProgressWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LP
 
 LRESULT ProgressWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ERASEBKGND:
+            return 1; // Double-buffered WM_PAINT avoids flicker
+
         case kMsgRefresh:
             update_taskbar_and_tray();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+
+        case kMsgShot: {
+            std::wstring path;
+            { std::lock_guard<std::mutex> g(mtx_); path = pending_shot_path_; }
+            UpdateWindow(hwnd);
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            int w = cr.right;
+            int h = cr.bottom;
+            bool ok = false;
+            if (w > 0 && h > 0 && !path.empty()) {
+                HDC wdc = GetDC(hwnd);
+                HDC mem = CreateCompatibleDC(wdc);
+                HBITMAP bmp = CreateCompatibleBitmap(wdc, w, h);
+                HGDIOBJ old = SelectObject(mem, bmp);
+
+                // 1. Render full themed client surface (header, speed graph, dual/glossy progress bars, stats, status pill)
+                render_surface(mem, cr);
+
+                // 2. Composite child comboboxes cleanly using styled themed boxes + current text
+                auto paint_combo = [&](HWND hc) {
+                    if (!hc || !IsWindowVisible(hc)) return;
+                    RECT r{};
+                    GetWindowRect(hc, &r);
+                    MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<LPPOINT>(&r), 2);
+                    int r_rad = std::max(2, S(std::min(theme_.corner_radius, 6)));
+                    COLORREF cb_bg = theme_.is_dark ? theme_.card : RGB(255, 255, 255);
+                    draw_round_box(mem, r, r_rad, cb_bg, theme_.btn_border, 1);
+                    wchar_t txt[128] = {};
+                    int sel = static_cast<int>(SendMessageW(hc, CB_GETCURSEL, 0, 0));
+                    if (sel >= 0) SendMessageW(hc, CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(txt));
+                    SetBkMode(mem, TRANSPARENT);
+                    SetTextColor(mem, theme_.text);
+                    HGDIOBJ of = ui_font_sm_ ? SelectObject(mem, ui_font_sm_) : nullptr;
+                    RECT tr{r.left + S(8), r.top, r.right - S(20), r.bottom};
+                    DrawTextW(mem, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    // Dropdown chevron
+                    int cx = r.right - S(12);
+                    int cy = (r.top + r.bottom) / 2;
+                    HPEN chev = CreatePen(PS_SOLID, 1, theme_.muted);
+                    HGDIOBJ op = SelectObject(mem, chev);
+                    MoveToEx(mem, cx - S(3), cy - S(2), nullptr);
+                    LineTo(mem, cx, cy + S(2));
+                    LineTo(mem, cx + S(4), cy - S(2));
+                    SelectObject(mem, op);
+                    DeleteObject(chev);
+                    if (of) SelectObject(mem, of);
+                };
+                for (HWND c : {cmb_limit_, cmb_after_, cmb_theme_}) paint_combo(c);
+
+                // 3. Composite all visible owner-drawn buttons using our exact draw_owner_button renderer
+                for (HWND b : {btn_open_, btn_run_now_, btn_pin_, btn_compact_, btn_pause_, btn_cancel_}) {
+                    if (!b || !IsWindowVisible(b)) continue;
+                    RECT r{};
+                    GetWindowRect(b, &r);
+                    MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<LPPOINT>(&r), 2);
+                    DRAWITEMSTRUCT dis{};
+                    dis.CtlType = ODT_BUTTON;
+                    dis.CtlID = static_cast<UINT>(GetDlgCtrlID(b));
+                    dis.hwndItem = b;
+                    dis.hDC = mem;
+                    dis.rcItem = r;
+                    dis.itemState = IsWindowEnabled(b) ? 0 : ODS_DISABLED;
+                    draw_owner_button(&dis);
+                }
+
+                ok = save_hbitmap_to_bmp24(mem, bmp, w, h, path);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                ReleaseDC(hwnd, wdc);
+            }
+            shot_ok_.store(ok, std::memory_order_relaxed);
+            shot_done_.store(true, std::memory_order_release);
+            return 0;
+        }
 
         case kMsgDone: {
             CopyResult r;
@@ -640,7 +882,7 @@ LRESULT ProgressWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             show_completion_notification(r);
             if (keep_open) {
                 expand_error_drawer();
-            } else {
+            } else if (auto_close_on_finish_.load(std::memory_order_relaxed)) {
                 SetTimer(hwnd, kTimerAutoClose, 550, nullptr);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -660,8 +902,8 @@ LRESULT ProgressWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
         case WM_CTLCOLORLISTBOX: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, light_theme_ ? RGB(30, 41, 59) : RGB(230, 237, 247));
-            SetBkColor(hdc, light_theme_ ? RGB(255, 255, 255) : RGB(13, 17, 24));
+            SetTextColor(hdc, theme_.list_text);
+            SetBkColor(hdc, theme_.list_bg);
             return reinterpret_cast<LRESULT>(list_bg_brush_);
         }
 
@@ -681,6 +923,22 @@ LRESULT ProgressWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             } else if (id == kCmbAfterId && code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(cmb_after_, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel <= 5) post_action_.store(static_cast<uint32_t>(sel), std::memory_order_relaxed);
+            } else if (id == kCmbThemeId && code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(cmb_theme_, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && static_cast<size_t>(sel) < theme_choices_.size()) {
+                    apply_theme(theme_choices_[sel].id, true);
+                }
+            } else if (id == kBtnPinId) {
+                topmost_ = !topmost_;
+                SetWindowTextW(btn_pin_, topmost_ ? L"Pinned" : L"Pin Top");
+                relayout_controls();
+                InvalidateRect(btn_pin_, nullptr, TRUE);
+            } else if (id == kBtnCompactId) {
+                compact_mode_ = !compact_mode_;
+                SetWindowTextW(btn_compact_, compact_mode_ ? L"Full UI" : L"Compact");
+                relayout_controls();
+                InvalidateRect(hwnd, nullptr, TRUE);
+                InvalidateRect(btn_compact_, nullptr, TRUE);
             } else if (id == kBtnRunNowId && run_now_flag_) {
                 run_now_flag_->store(true, std::memory_order_relaxed);
                 ShowWindow(btn_run_now_, SW_HIDE);
@@ -747,34 +1005,11 @@ LRESULT ProgressWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ProgressWindow::paint(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
+void ProgressWindow::render_surface(HDC mem, const RECT& rc) {
+    const ThemePalette& th = theme_;
+    int rad = S(th.corner_radius);
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
-
-    // Modern Dark / Light palette
-    const COLORREF cBg      = light_theme_ ? RGB(245, 247, 251) : RGB(18, 22, 30);
-    const COLORREF cCard    = light_theme_ ? RGB(255, 255, 255) : RGB(24, 30, 41);
-    const COLORREF cCardBdr = light_theme_ ? RGB(218, 225, 236) : RGB(44, 53, 70);
-    const COLORREF cGraphBg = light_theme_ ? RGB(250, 252, 255) : RGB(13, 17, 24);
-    const COLORREF cGrid    = light_theme_ ? RGB(228, 234, 243) : RGB(33, 41, 55);
-    const COLORREF cText    = light_theme_ ? RGB(20, 28, 40)    : RGB(240, 245, 252);
-    const COLORREF cMuted   = light_theme_ ? RGB(92, 106, 126)  : RGB(148, 163, 184);
-    const COLORREF cBarBg   = light_theme_ ? RGB(224, 231, 241) : RGB(32, 39, 53);
-    const COLORREF cAccent  = light_theme_ ? RGB(22, 163, 94)   : RGB(56, 224, 138);
-    const COLORREF cArea    = light_theme_ ? RGB(214, 245, 227) : RGB(20, 66, 48);
-    const COLORREF cWarn    = light_theme_ ? RGB(194, 114, 10)  : RGB(251, 191, 66);
-    const COLORREF cWarnBg  = light_theme_ ? RGB(254, 243, 199) : RGB(52, 40, 18);
-    const COLORREF cInfo    = light_theme_ ? RGB(29, 104, 206)  : RGB(125, 196, 255);
-    const COLORREF cInfoBg  = light_theme_ ? RGB(236, 244, 255) : RGB(22, 36, 56);
-    const COLORREF cErr     = RGB(232, 82, 82);
-
-    HBRUSH bg = CreateSolidBrush(cBg);
+    HBRUSH bg = CreateSolidBrush(th.bg);
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
@@ -801,6 +1036,8 @@ void ProgressWindow::paint(HWND hwnd) {
                                DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     HFONT fSmall = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    HFONT fTiny  = CreateFontW(-S(11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     int pad = S(16);
     int right = rc.right - pad;
@@ -811,103 +1048,149 @@ void ProgressWindow::paint(HWND hwnd) {
     swprintf(speed_txt, 64, L"%.1f MB/s", cur_mbps);
 
     SelectObject(mem, fTitle);
-    SetTextColor(mem, cText);
+    SetTextColor(mem, th.text);
     RECT rSub{pad, S(10), right - S(130), S(34)};
     DrawTextW(mem, subtitle_.c_str(), -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    SetTextColor(mem, (paused || lp.queued_waiting) ? cWarn : (has_err ? cErr : cAccent));
+    SetTextColor(mem, (paused || lp.queued_waiting) ? th.warn : (has_err ? th.err : th.accent));
     RECT rSpd{right - S(132), S(10), right, S(34)};
     DrawTextW(mem, lp.queued_waiting ? L"QUEUED" : (paused ? L"PAUSED" : speed_txt), -1, &rSpd, DT_RIGHT | DT_SINGLELINE);
 
     SelectObject(mem, fBody);
-    SetTextColor(mem, cMuted);
+    SetTextColor(mem, th.muted);
     std::wstring cur_label = lp.current_file.empty() ? L"Preparing files..." : (L"File: " + lp.current_file);
-    RECT rCur{pad, S(36), right - S(124), S(54)};
+    RECT rCur{pad, S(36), right - S(136), S(54)};
     DrawTextW(mem, cur_label.c_str(), -1, &rCur, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     wchar_t peak_txt[64];
-    swprintf(peak_txt, 64, L"Peak %.0f MB/s", peak / 1.15);
-    RECT rPeak{right - S(124), S(36), right, S(54)};
+    swprintf(peak_txt, 64, L"Peak %.0f MB/s", peak);
+    RECT rPeak{right - S(136), S(36), right, S(54)};
     DrawTextW(mem, peak_txt, -1, &rPeak, DT_RIGHT | DT_SINGLELINE);
 
-    // Rounded speed graph card
-    RECT gbox{pad, S(58), right, S(140)};
-    draw_round_box(mem, gbox, S(10), cGraphBg, cCardBdr, 1);
+    int y = S(58);
 
-    HRGN clipGraph = CreateRoundRectRgn(gbox.left + 1, gbox.top + 1, gbox.right, gbox.bottom, S(9), S(9));
-    SelectClipRgn(mem, clipGraph);
+    // Optional Rounded Speed Graph Card (hidden in Compact mini-mode)
+    if (!compact_mode_) {
+        RECT gbox{pad, y, right, y + S(84)};
+        draw_round_box(mem, gbox, rad, th.graph_bg, th.card_border, 1);
 
-    HPEN gridPen = CreatePen(PS_SOLID, 1, cGrid);
-    HGDIOBJ oldPen = SelectObject(mem, gridPen);
-    for (int i = 1; i <= 3; ++i) {
-        int y = gbox.top + ((gbox.bottom - gbox.top) * i) / 4;
-        MoveToEx(mem, gbox.left, y, nullptr);
-        LineTo(mem, gbox.right, y);
-    }
+        HRGN clipGraph = CreateRoundRectRgn(gbox.left + 1, gbox.top + 1, gbox.right, gbox.bottom, std::max(1, rad - 1), std::max(1, rad - 1));
+        SelectClipRgn(mem, clipGraph);
 
-    if (hist.size() >= 2) {
-        int gw = gbox.right - gbox.left - S(4);
-        int gh = gbox.bottom - gbox.top - S(10);
-        std::vector<POINT> poly;
-        poly.reserve(hist.size() + 2);
-        for (size_t i = 0; i < hist.size(); ++i) {
-            int x = gbox.left + S(2) + static_cast<int>((static_cast<double>(i) / 63.0) * gw);
-            double norm = std::clamp(hist[i] / std::max(peak, 10.0), 0.0, 1.0);
-            int y = gbox.bottom - S(3) - static_cast<int>(norm * gh);
-            poly.push_back({x, y});
+        HPEN gridPen = CreatePen(PS_SOLID, 1, th.grid);
+        HGDIOBJ oldPen = SelectObject(mem, gridPen);
+        for (int i = 1; i <= 3; ++i) {
+            int gy = gbox.top + ((gbox.bottom - gbox.top) * i) / 4;
+            MoveToEx(mem, gbox.left, gy, nullptr);
+            LineTo(mem, gbox.right, gy);
         }
-        std::vector<POINT> fillPts = poly;
-        fillPts.push_back({poly.back().x, gbox.bottom - 1});
-        fillPts.push_back({poly.front().x, gbox.bottom - 1});
-        HBRUSH areaBrush = CreateSolidBrush(cArea);
-        HPEN nullPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
-        HGDIOBJ ob = SelectObject(mem, areaBrush);
-        SelectObject(mem, nullPen);
-        Polygon(mem, fillPts.data(), static_cast<int>(fillPts.size()));
-        SelectObject(mem, ob);
-        DeleteObject(areaBrush);
 
-        HPEN linePen = CreatePen(PS_SOLID, std::max(2, S(2)), paused ? cWarn : cAccent);
-        SelectObject(mem, linePen);
-        Polyline(mem, poly.data(), static_cast<int>(poly.size()));
-        SelectObject(mem, gridPen);
-        DeleteObject(linePen);
+        if (hist.size() >= 2) {
+            int gw = gbox.right - gbox.left - S(4);
+            int gh = gbox.bottom - gbox.top - S(10);
+            std::vector<POINT> poly;
+            poly.reserve(hist.size() + 2);
+            double graph_max = std::max(peak * 1.15, 10.0);
+            for (size_t i = 0; i < hist.size(); ++i) {
+                int x = gbox.left + S(2) + static_cast<int>((static_cast<double>(i) / 63.0) * gw);
+                double norm = std::clamp(hist[i] / graph_max, 0.0, 1.0);
+                int py = gbox.bottom - S(3) - static_cast<int>(norm * gh);
+                poly.push_back({x, py});
+            }
+            std::vector<POINT> fillPts = poly;
+            fillPts.push_back({poly.back().x, gbox.bottom - 1});
+            fillPts.push_back({poly.front().x, gbox.bottom - 1});
+            HBRUSH areaBrush = CreateSolidBrush(th.area_fill);
+            HPEN nullPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
+            HGDIOBJ ob = SelectObject(mem, areaBrush);
+            SelectObject(mem, nullPen);
+            Polygon(mem, fillPts.data(), static_cast<int>(fillPts.size()));
+            SelectObject(mem, ob);
+            DeleteObject(areaBrush);
+
+            HPEN linePen = CreatePen(PS_SOLID, std::max(2, S(2)), paused ? th.warn : th.accent);
+            SelectObject(mem, linePen);
+            Polyline(mem, poly.data(), static_cast<int>(poly.size()));
+            SelectObject(mem, gridPen);
+            DeleteObject(linePen);
+        }
+        SelectObject(mem, oldPen);
+        DeleteObject(gridPen);
+        SelectClipRgn(mem, nullptr);
+        DeleteObject(clipGraph);
+
+        // Subtle theme badge in top-right corner of graph
+        SelectObject(mem, fTiny);
+        SetTextColor(mem, th.muted);
+        RECT rThemeTag{gbox.left + S(8), gbox.top + S(4), gbox.right - S(8), gbox.top + S(18)};
+        DrawTextW(mem, th.display_name, -1, &rThemeTag, DT_RIGHT | DT_SINGLELINE);
+
+        y = gbox.bottom + S(8);
     }
-    SelectObject(mem, oldPen);
-    DeleteObject(gridPen);
-    SelectClipRgn(mem, nullptr);
-    DeleteObject(clipGraph);
 
-    // Rounded progress bar
-    RECT pbar{pad, S(148), right, S(170)};
-    draw_round_box(mem, pbar, S(10), cBarBg, cCardBdr, 1);
+    auto draw_progress_bar = [&](const RECT& bar_rc, double pct_val, COLORREF fill_col, COLORREF hi_col, const wchar_t* label_txt, bool glossy) {
+        draw_round_box(mem, bar_rc, rad, th.bar_bg, th.card_border, 1);
+        int fillW = static_cast<int>(std::clamp(pct_val, 0.0, 1.0) * (bar_rc.right - bar_rc.left));
+        if (fillW > 2) {
+            HRGN clipBar = CreateRoundRectRgn(bar_rc.left + 1, bar_rc.top + 1, bar_rc.right, bar_rc.bottom, std::max(1, rad - 1), std::max(1, rad - 1));
+            SelectClipRgn(mem, clipBar);
+            RECT pfill{bar_rc.left, bar_rc.top, bar_rc.left + fillW, bar_rc.bottom};
+            HBRUSH pfg = CreateSolidBrush(fill_col);
+            FillRect(mem, &pfill, pfg);
+            DeleteObject(pfg);
 
+            if (glossy) {
+                int midY = bar_rc.top + (bar_rc.bottom - bar_rc.top) / 2;
+                RECT phi{bar_rc.left, bar_rc.top, bar_rc.left + fillW, midY};
+                HBRUSH phb = CreateSolidBrush(hi_col);
+                FillRect(mem, &phi, phb);
+                DeleteObject(phb);
+            }
+
+            SelectClipRgn(mem, nullptr);
+            DeleteObject(clipBar);
+        }
+        if (label_txt && label_txt[0] != L'\0') {
+            SelectObject(mem, fSmall);
+            SetTextColor(mem, (pct_val < 0.48) ? th.bar_text_empty : th.bar_text_fill);
+            DrawTextW(mem, label_txt, -1, const_cast<LPRECT>(&bar_rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    };
+
+    // TeraCopy-style Dual Progress Bars (Current File strip + Overall Bar)
+    if (th.show_dual_bar) {
+        double file_pct = 0.0;
+        if (finished) file_pct = 1.0;
+        else if (lp.file_bytes_total > 0) file_pct = std::clamp(static_cast<double>(lp.file_bytes_done) / static_cast<double>(lp.file_bytes_total), 0.0, 1.0);
+        else if (lp.wire.bytes_total > 0) file_pct = std::clamp(static_cast<double>(lp.wire.bytes_done) / static_cast<double>(lp.wire.bytes_total), 0.0, 1.0);
+
+        RECT fbar{pad, y, right, y + S(16)};
+        wchar_t ft_txt[64];
+        swprintf(ft_txt, 64, L"Current File: %.0f%%", file_pct * 100.0);
+        COLORREF fcol = has_err ? th.err : ((paused || lp.queued_waiting) ? th.warn : th.bar_file_fill);
+        COLORREF fhi = RGB(std::min(255, GetRValue(fcol) + 34), std::min(255, GetGValue(fcol) + 34), std::min(255, GetBValue(fcol) + 34));
+        draw_progress_bar(fbar, file_pct, fcol, fhi, ft_txt, th.glossy_bar);
+        y = fbar.bottom + S(6);
+    }
+
+    // Main Overall Progress Bar
     double pct = 0.0;
     if (finished) pct = 1.0;
     else if (lp.wire.bytes_total > 0) pct = std::clamp(static_cast<double>(lp.wire.bytes_done) / static_cast<double>(lp.wire.bytes_total), 0.0, 1.0);
     else if (lp.wire.files_total > 0) pct = std::clamp(static_cast<double>(lp.wire.files_done) / static_cast<double>(lp.wire.files_total), 0.0, 1.0);
 
-    int fillW = static_cast<int>(pct * (pbar.right - pbar.left));
-    if (fillW > 2) {
-        HRGN clipBar = CreateRoundRectRgn(pbar.left + 1, pbar.top + 1, pbar.right, pbar.bottom, S(9), S(9));
-        SelectClipRgn(mem, clipBar);
-        RECT pfill{pbar.left, pbar.top, pbar.left + fillW, pbar.bottom};
-        HBRUSH pfg = CreateSolidBrush(has_err ? cErr : ((paused || lp.queued_waiting) ? cWarn : cAccent));
-        FillRect(mem, &pfill, pfg);
-        DeleteObject(pfg);
-        SelectClipRgn(mem, nullptr);
-        DeleteObject(clipBar);
-    }
+    RECT pbar{pad, y, right, y + S(22)};
+    wchar_t pct_txt[48];
+    if (th.show_dual_bar) swprintf(pct_txt, 48, L"Total: %.0f%%", pct * 100.0);
+    else swprintf(pct_txt, 48, L"%.0f%%", pct * 100.0);
+    COLORREF mcol = has_err ? th.err : ((paused || lp.queued_waiting) ? th.warn : th.bar_fill);
+    draw_progress_bar(pbar, pct, mcol, th.bar_highlight, pct_txt, th.glossy_bar);
 
-    wchar_t pct_txt[32];
-    swprintf(pct_txt, 32, L"%.0f%%", pct * 100.0);
-    SelectObject(mem, fSmall);
-    SetTextColor(mem, (light_theme_ && pct < 0.48) ? cText : RGB(255, 255, 255));
-    DrawTextW(mem, pct_txt, -1, &pbar, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    y = pbar.bottom + S(7);
 
     // Stats + ETA line
     SelectObject(mem, fBody);
-    SetTextColor(mem, cText);
+    SetTextColor(mem, th.text);
     wchar_t stats_txt[256];
     if (finished && !summary.empty()) {
         wcsncpy(stats_txt, summary.c_str(), 255);
@@ -923,44 +1206,136 @@ void ProgressWindow::paint(HWND hwnd) {
                  format_bytes(lp.wire.bytes_done).c_str(), format_bytes(lp.wire.bytes_total).c_str(),
                  eta_str.c_str(), format_duration(lp.elapsed_ms / 1000).c_str());
     }
-    RECT rStats{pad, S(177), right, S(197)};
+    RECT rStats{pad, y, right, y + S(20)};
     DrawTextW(mem, stats_txt, -1, &rStats, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Rounded Engine & Bottleneck status pill
-    bool warn_hint = is_warning_hint(lp.bottleneck_hint);
-    RECT rPill{pad, S(203), right, S(229)};
-    draw_round_box(mem, rPill, S(8), warn_hint ? cWarnBg : cInfoBg, warn_hint ? cWarn : cCardBdr, 1);
+    y += S(25);
 
-    // Status dot inside pill
-    int dotSz = S(7);
-    int dotX = rPill.left + S(10);
-    int dotY = (rPill.top + rPill.bottom - dotSz) / 2;
-    HBRUSH dotBr = CreateSolidBrush(has_err ? cErr : (warn_hint ? cWarn : cAccent));
-    HPEN nullPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
-    HGDIOBJ ob = SelectObject(mem, dotBr);
-    HGDIOBJ op = SelectObject(mem, nullPen);
-    Ellipse(mem, dotX, dotY, dotX + dotSz, dotY + dotSz);
-    SelectObject(mem, ob);
-    SelectObject(mem, op);
-    DeleteObject(dotBr);
+    // Rounded Engine & Bottleneck status pill (hidden in compact mode to keep mini view super crisp)
+    if (!compact_mode_) {
+        bool warn_hint = is_warning_hint(lp.bottleneck_hint);
+        RECT rPill{pad, y, right, y + S(26)};
+        draw_round_box(mem, rPill, std::max(2, S(std::min(th.corner_radius, 8))),
+                       warn_hint ? th.warn_bg : th.info_bg, warn_hint ? th.warn : th.card_border, 1);
 
-    SelectObject(mem, fSmall);
-    SetTextColor(mem, warn_hint ? cWarn : cInfo);
-    wchar_t badge_txt[256];
-    swprintf(badge_txt, 256, L"%ls  |  %ls", pipeline_name(lp.wire.active_pipeline), lp.bottleneck_hint.c_str());
-    RECT rBadge{dotX + dotSz + S(8), rPill.top, rPill.right - S(8), rPill.bottom};
-    DrawTextW(mem, badge_txt, -1, &rBadge, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        int dotSz = S(7);
+        int dotX = rPill.left + S(10);
+        int dotY = (rPill.top + rPill.bottom - dotSz) / 2;
+        HBRUSH dotBr = CreateSolidBrush(has_err ? th.err : (warn_hint ? th.warn : th.accent));
+        HPEN nullPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
+        HGDIOBJ ob = SelectObject(mem, dotBr);
+        HGDIOBJ op = SelectObject(mem, nullPen);
+        Ellipse(mem, dotX, dotY, dotX + dotSz, dotY + dotSz);
+        SelectObject(mem, ob);
+        SelectObject(mem, op);
+        DeleteObject(dotBr);
 
-    (void)cCard;
+        SelectObject(mem, fSmall);
+        SetTextColor(mem, warn_hint ? th.warn : th.info);
+        wchar_t badge_txt[256];
+        swprintf(badge_txt, 256, L"%ls  |  %ls", pipeline_name(lp.wire.active_pipeline), lp.bottleneck_hint.c_str());
+        RECT rBadge{dotX + dotSz + S(8), rPill.top, rPill.right - S(8), rPill.bottom};
+        DrawTextW(mem, badge_txt, -1, &rBadge, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
     DeleteObject(fTitle);
     DeleteObject(fBody);
     DeleteObject(fSmall);
+    DeleteObject(fTiny);
+}
+
+void ProgressWindow::paint(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    render_surface(mem, rc);
 
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+}
+
+int run_theme_preview_demo(const std::wstring& theme_id,
+                           const std::wstring& shot_bmp_path,
+                           bool start_topmost,
+                           bool start_compact) {
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> pause{false};
+    std::atomic<uint32_t> limit{0};
+    std::atomic<bool> run_now{false};
+
+    const ThemePalette& th = resolve_theme(theme_id);
+    std::wstring title = std::wstring(L"StarCopy v0.7.0 - ") + th.display_name;
+    ProgressWindow ui(title, L"Copying to D:\\Backups\\Windows11_Archive\\",
+                      L"D:\\Backups\\Windows11_Archive",
+                      &cancel, &pause, false, &limit, &run_now,
+                      PostCopyAction::None, theme_id, start_topmost, start_compact);
+    ui.set_auto_close_on_finish(false);
+    ui.start();
+
+    // Feed a realistic speed curve & transfer state (64% total, 78% current file)
+    static const double kCurve[] = {
+        42, 118, 245, 390, 488, 512, 504, 520, 518, 495, 510, 528, 535, 522, 515, 529,
+        542, 538, 524, 519, 531, 540, 548, 536, 529, 533, 545, 552, 541, 536, 544, 549,
+        539, 532, 540, 547, 551, 543, 537, 546, 554, 548, 541, 539, 545, 550
+    };
+    const uint64_t total_bytes = 4200ULL * 1024ULL * 1024ULL;
+    const uint64_t file_total  = 1850ULL * 1024ULL * 1024ULL;
+
+    if (!shot_bmp_path.empty()) {
+        for (size_t i = 0; i < std::size(kCurve); ++i) {
+            LiveProgress lp{};
+            lp.wire.files_total = 128;
+            lp.wire.files_done = static_cast<uint64_t>((i * 82) / std::size(kCurve));
+            lp.wire.bytes_total = total_bytes;
+            lp.wire.bytes_done = (total_bytes * (18 + i)) / 100;
+            lp.wire.speed_bps = static_cast<uint64_t>(kCurve[i] * 1024.0 * 1024.0);
+            lp.wire.active_pipeline = 2; // Unbuffered IOCP
+            lp.current_file = L"Windows11_24H2_Enterprise_x64.iso";
+            lp.file_bytes_total = file_total;
+            lp.file_bytes_done = (file_total * 78) / 100;
+            lp.elapsed_ms = 5100;
+            lp.bottleneck_hint = L"NVMe -> NVMe (optimal dual-bus unbuffered pipeline)";
+            ui.update(lp);
+        }
+        Sleep(250);
+        bool ok = ui.capture_bmp(shot_bmp_path);
+        ui.close_and_join();
+        return ok ? 0 : 1;
+    }
+
+    // Interactive animated preview until user clicks Cancel/Close
+    size_t tick = 0;
+    while (!cancel.load(std::memory_order_relaxed)) {
+        if (!pause.load(std::memory_order_relaxed)) {
+            double sp = kCurve[tick % std::size(kCurve)] + std::sin(static_cast<double>(tick) * 0.35) * 14.0;
+            LiveProgress lp{};
+            lp.wire.files_total = 128;
+            lp.wire.files_done = (tick * 2) % 128;
+            lp.wire.bytes_total = total_bytes;
+            lp.wire.bytes_done = (total_bytes * ((tick * 2) % 100)) / 100;
+            lp.wire.speed_bps = static_cast<uint64_t>(std::max(10.0, sp) * 1024.0 * 1024.0);
+            lp.wire.active_pipeline = 2;
+            lp.current_file = L"Windows11_24H2_Enterprise_x64.iso";
+            lp.file_bytes_total = file_total;
+            lp.file_bytes_done = (file_total * ((tick * 5) % 100)) / 100;
+            lp.elapsed_ms = static_cast<uint64_t>(tick * 120);
+            lp.bottleneck_hint = L"Theme Preview Mode (pick any theme from the dropdown!)";
+            ui.update(lp);
+            ++tick;
+        }
+        Sleep(120);
+    }
+    ui.close_and_join();
+    return 0;
 }
 
 } // namespace sc
