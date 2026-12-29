@@ -17,6 +17,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup MSYS2 MinGW-w64 (x64 & x86)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -36,9 +37,12 @@ jobs:
 
       - name: Build x64, x86, and Windows XP SP3+ targets + PE Audit
         shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content VERSION -Raw).Trim()
+          $msysRoot = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { 'C:\msys64' }
           New-Item -ItemType Directory -Force -Path bin, build, dist | Out-Null
 
           function Audit-ZeroDep($objdump, $pe) {
@@ -77,7 +81,7 @@ jobs:
           )
 
           foreach ($t in @('x64','x86','xp')) {
-            $msysBin = if ($t -eq 'x64') { 'C:\msys64\mingw64\bin' } else { 'C:\msys64\mingw32\bin' }
+            $msysBin = if ($t -eq 'x64') { Join-Path $msysRoot 'mingw64\bin' } else { Join-Path $msysRoot 'mingw32\bin' }
             $env:PATH = "$msysBin;$env:PATH"
             $gxx = Join-Path $msysBin 'g++.exe'
             $windres = Join-Path $msysBin 'windres.exe'
