@@ -107,7 +107,7 @@ jobs:
 
             if ($isXp) {
               Audit-Xp $objdump "bin/$exeName"
-              & $gxx @common -Wl,--subsystem,windows:5.01 -shared src/shell/xp_hook_dllmain.cpp src/shell/iat_hook.cpp src/common/xp_shims.cpp src/shell/StarCopyXpHook.def -o bin/StarCopyXpHook.dll -lole32 -lshell32 -ladvapi32 -luuid -luser32 @staticTail
+              & $gxx @common '-Wl,--subsystem,windows:5.01' -shared src/shell/xp_hook_dllmain.cpp src/shell/iat_hook.cpp src/common/xp_shims.cpp src/shell/StarCopyXpHook.def -o bin/StarCopyXpHook.dll -lole32 -lshell32 -ladvapi32 -luuid -luser32 @staticTail
               if ($LASTEXITCODE -ne 0) { throw "StarCopyXpHook.dll build failed" }
               Audit-Xp $objdump 'bin/StarCopyXpHook.dll'
             } else {
